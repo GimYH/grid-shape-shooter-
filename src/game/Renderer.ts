@@ -17,6 +17,12 @@ export class CanvasRenderer {
   public canvasWidth = 1920;
   public canvasHeight = 1080;
 
+  // Mobile portrait layout (v1): the world shrinks to a 1080x1080
+  // square. Y geometry is unchanged; only the X origins move (the
+  // board is 1038 wide, so the origin becomes (1080-1038)/2 = 21).
+  // Landscape keeps the original 1920x1080 constants exactly.
+  public layout: 'landscape' | 'portrait' = 'landscape';
+
   // Board layout geometry (v2.2: 9x5, 110x56 cells, 6px gap)
   public cellW = 110;
   public cellH = 56;
@@ -72,10 +78,7 @@ export class CanvasRenderer {
   }
 
   constructor() {
-    const totalGridW = GRID_COLS * this.cellW + (GRID_COLS - 1) * this.gap;
-    // Center grids horizontally in the 1920 canvas
-    this.enemyOriginX = Math.round((this.canvasWidth - totalGridW) / 2);
-    this.playerOriginX = this.enemyOriginX;
+    this.setLayout(1920, 1080, 'landscape');
     // Preload the cut-in portraits (data URLs; the first draw may miss
     // while they load, later cut-ins hit the cache).
     if (typeof window !== 'undefined') {
@@ -85,6 +88,17 @@ export class CanvasRenderer {
         this.portraitImages.set(arch.id, img);
       }
     }
+  }
+
+  // Mobile portrait layout: switch the world size and re-derive the
+  // board X origins from the new width. Y origins never change.
+  public setLayout(width: number, height: number, layout: 'landscape' | 'portrait') {
+    this.canvasWidth = width;
+    this.canvasHeight = height;
+    this.layout = layout;
+    const totalGridW = GRID_COLS * this.cellW + (GRID_COLS - 1) * this.gap;
+    this.enemyOriginX = Math.round((this.canvasWidth - totalGridW) / 2);
+    this.playerOriginX = this.enemyOriginX;
   }
 
   public render(
@@ -260,20 +274,23 @@ export class CanvasRenderer {
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, this.canvasWidth, this.canvasHeight);
     // Crack lines radiating from the boss position (top center).
+    // Written as offsets from the canvas center so the portrait world
+    // (1080 wide) keeps the same shape; landscape is unchanged (960).
+    const cx = this.canvasWidth / 2;
     const cracks: [number, number][][] = [
-      [[960, 210], [920, 150], [880, 110], [850, 60]],
-      [[960, 210], [1010, 140], [1050, 90], [1090, 50]],
-      [[960, 210], [890, 190], [820, 170], [760, 180]],
-      [[960, 210], [1030, 200], [1100, 220], [1170, 200]],
-      [[960, 210], [950, 280], [970, 340], [940, 400]],
+      [[0, 0], [-40, -60], [-80, -100], [-110, -150]],
+      [[0, 0], [50, -70], [90, -120], [130, -160]],
+      [[0, 0], [-70, -20], [-140, -40], [-200, -30]],
+      [[0, 0], [70, -10], [140, 10], [210, -10]],
+      [[0, 0], [-10, 70], [10, 130], [-20, 190]],
     ];
     ctx.strokeStyle = `rgba(255, 32, 64, ${alpha})`;
     ctx.lineWidth = 2.5;
     ctx.lineJoin = 'miter';
     for (const path of cracks) {
       ctx.beginPath();
-      ctx.moveTo(path[0][0], path[0][1]);
-      for (let i = 1; i < path.length; i++) ctx.lineTo(path[i][0], path[i][1]);
+      ctx.moveTo(cx + path[0][0], 210 + path[0][1]);
+      for (let i = 1; i < path.length; i++) ctx.lineTo(cx + path[i][0], 210 + path[i][1]);
       ctx.stroke();
     }
     ctx.restore();
@@ -295,9 +312,11 @@ export class CanvasRenderer {
     const fadeOut = Math.min(1, remaining / 300);
     const alpha = Math.min(slideIn, fadeOut);
     const size = 130;
-    // Right end of the neutral zone; the DOM right cockpit starts at
-    // x=1484, so the portrait (130px) parks at 1342..1472.
-    const x = 1342 + (1 - slideIn) * 60;
+    // Right end of the neutral zone. Landscape parks the portrait at
+    // 1342..1472 (the DOM right cockpit starts at x=1484). Portrait has
+    // no side cockpits, so it parks at the right edge of the 1080 world.
+    const rightEdge = this.layout === 'portrait' ? this.canvasWidth - 12 : 1472;
+    const x = rightEdge - size + (1 - slideIn) * 60;
     const y = this.neutralZoneY + this.neutralZoneHeight / 2 - size / 2;
     const color = ARCHETYPES[cutin.portrait]?.color ?? '#FFFFFF';
 
@@ -666,9 +685,9 @@ export class CanvasRenderer {
     ctx.textAlign = 'center';
     ctx.strokeStyle = 'rgba(3, 6, 12, 0.9)';
     ctx.lineWidth = 4;
-    ctx.strokeText('GOAL LINE · 목표 라인', 960, y - 12);
+    ctx.strokeText('GOAL LINE · 목표 라인', this.canvasWidth / 2, y - 12);
     ctx.fillStyle = 'rgba(0, 255, 170, 0.9)';
-    ctx.fillText('GOAL LINE · 목표 라인', 960, y - 12);
+    ctx.fillText('GOAL LINE · 목표 라인', this.canvasWidth / 2, y - 12);
     ctx.restore();
   }
 

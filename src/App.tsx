@@ -13,6 +13,7 @@ import { CharacterSelectModal } from './components/CharacterSelectModal';
 import { OnlineRoomModal } from './components/OnlineRoomModal';
 import { OnscreenControls } from './components/OnscreenControls';
 import { MobileJoystickControls } from './components/MobileJoystickControls';
+import { PortraitTopStrip, PortraitBottomStrip } from './components/PortraitStrips';
 import { ArchetypeId, GameMode } from './types/game';
 import { soundManager } from './audio/soundManager';
 import { EffectQuality } from './game/ParticleSystem';
@@ -80,9 +81,9 @@ export default function App() {
   const [scale, setScale] = useState(1);
   // Mobile portrait joystick: shown only when the viewport is taller than
   // wide (ratio only, touch device or not). Rotations/resizes switch it
-  // immediately. stageBottom is the measured bottom edge of the 16:9
-  // stage container, used to park the controls in the letterbox band
-  // below the stage instead of on top of the canvas.
+  // immediately. stageBottom is the measured bottom edge of the stage
+  // container, used to park the controls in the band below the stage
+  // (portrait: below the bottom strip) instead of on top of the canvas.
   const [isPortrait, setIsPortrait] = useState<boolean>(
     () => typeof window !== 'undefined' && window.innerHeight > window.innerWidth
   );
@@ -91,56 +92,78 @@ export default function App() {
     () => typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches
   );
   const [stageBottom, setStageBottom] = useState(0);
-  // Temporary portrait scroll-down: on phones the 100vh container can be
-  // taller than the visible viewport (browser toolbar), so the joystick
-  // band's bottom is clipped and the page can't scroll (overflow-hidden).
-  // The button shifts the stage + band up by the hidden amount.
-  const [scrollShift, setScrollShift] = useState(0);
-  const [scrollOverflow, setScrollOverflow] = useState(0);
+
+  // Mobile portrait layout v1: the 1080x1080 square world, single/boss/
+  // arcade only. Online, royale and local 2P keep the 16:9 world — their
+  // move sync is world-pixel based, so a different world width would
+  // desync the peer. During a battle the engine's mode decides; on the
+  // title screen the selected mode decides.
+  const activeMode: GameMode =
+    gameStatus !== 'title' && engineRef.current ? engineRef.current.mode : selectedMode;
+  const portraitActive =
+    isPortrait && (activeMode === 'single' || activeMode === 'boss' || activeMode === 'arcade');
 
   useEffect(() => {
-    const measureOverflow = () => {
-      const containerH =
-        containerRef.current?.getBoundingClientRect().height ?? window.innerHeight;
-      const visibleH = window.visualViewport?.height ?? window.innerHeight;
-      const overflow = Math.max(0, Math.round(containerH - visibleH));
-      setScrollOverflow(overflow);
-      if (overflow === 0) setScrollShift(0);
-    };
-
     const handleResize = () => {
       if (!containerRef.current) return;
       const windowW = window.innerWidth;
       const windowH = window.innerHeight;
 
-      const targetW = 1920;
-      const targetH = 1080;
+      if (portraitActive) {
+        // Portrait world is a 1080x1080 square. The scale is width-based
+        // on phones; on near-square windows the height term caps it so
+        // the strips (48px x2 + 8px gaps) and a 150px joystick band
+        // still fit below the stage (262px reserve). The stage itself
+        // is never shrunk to make room — the band goes compact instead.
+        const vh = window.visualViewport?.height ?? window.innerHeight;
+        const scaleX = windowW / 1080;
+        const scaleY = Math.max(0, (vh - 262) / 1080);
+        setScale(Math.min(scaleX, scaleY));
+      } else {
+        const targetW = 1920;
+        const targetH = 1080;
 
-      const scaleX = windowW / targetW;
-      const scaleY = windowH / targetH;
-      const nextScale = Math.min(scaleX, scaleY);
-      setScale(nextScale);
+        const scaleX = windowW / targetW;
+        const scaleY = windowH / targetH;
+        const nextScale = Math.min(scaleX, scaleY);
+        setScale(nextScale);
+      }
       setIsPortrait(windowH > windowW);
       setIsCoarsePointer(window.matchMedia('(pointer: coarse)').matches);
-      if (windowH <= windowW) setScrollShift(0);
-      measureOverflow();
     };
 
     handleResize();
     window.addEventListener('resize', handleResize);
-    window.visualViewport?.addEventListener('resize', measureOverflow);
+    // The phone toolbar showing/hiding changes the visual viewport;
+    // re-run the scale so the stage + strips + band keep fitting.
+    window.visualViewport?.addEventListener('resize', handleResize);
     return () => {
       window.removeEventListener('resize', handleResize);
-      window.visualViewport?.removeEventListener('resize', measureOverflow);
+      window.visualViewport?.removeEventListener('resize', handleResize);
     };
-  }, []);
+  }, [portraitActive]);
+
+  // Rotation between the landscape and portrait worlds: switch the
+  // engine layout (characters keep their cell, projectiles shift by the
+  // origin delta) and pause a running battle so the switch never lands
+  // mid-flight. Online/royale/local-2P never enter portrait, so their
+  // sync is untouched.
+  const prevPortraitActiveRef = useRef(portraitActive);
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const changed = prevPortraitActiveRef.current !== portraitActive;
+    prevPortraitActiveRef.current = portraitActive;
+    engine.setPortraitLayout(portraitActive);
+    if (changed && gameStatus === 'playing') {
+      engine.togglePause();
+      setGameStatus('paused');
+    }
+  }, [portraitActive, gameStatus]);
 
   // Measure the stage container's actual position (transform-aware) so
-  // the mobile controls sit in the real letterbox band below it.
-  // Skip while shifted: getBoundingClientRect would return the shifted
-  // bottom and feed back into the band position.
+  // the mobile controls sit in the real band below it.
   useEffect(() => {
-    if (scrollShift > 0) return;
     const measure = () => {
       if (stageRef.current) {
         setStageBottom(stageRef.current.getBoundingClientRect().bottom);
@@ -153,12 +176,7 @@ export default function App() {
       cancelAnimationFrame(raf);
       window.removeEventListener('resize', measure);
     };
-  }, [scale, isPortrait, gameStatus, scrollShift]);
-
-  // A stale shift must never offset the title screen or result modals.
-  useEffect(() => {
-    if (gameStatus !== 'playing' && gameStatus !== 'paused' && gameStatus !== 'slowmo') setScrollShift(0);
-  }, [gameStatus]);
+  }, [scale, isPortrait, gameStatus, portraitActive]);
 
   // v2.2 Phase 2: mirror the engine's saved settings into the pause menu.
   useEffect(() => {
@@ -348,16 +366,27 @@ export default function App() {
   return (
     <div
       ref={containerRef}
-      className="relative w-screen h-screen bg-[#07090F] flex items-center justify-center overflow-hidden"
+      className={`relative w-screen h-screen bg-[#07090F] flex overflow-hidden gap-2 ${
+        portraitActive ? 'flex-col items-center justify-start' : 'items-center justify-center'
+      }`}
+      style={{ height: '100dvh' }}
     >
-      {/* 16:9 Letterboxed Game Container */}
+      {/* Mobile portrait v1: the top strip sits above the stage in the
+          column flow (in-game only); the bottom strip + joystick band
+          follow below it. */}
+      {portraitActive &&
+        (gameStatus === 'playing' || gameStatus === 'paused' || gameStatus === 'slowmo') &&
+        engineRef.current && <PortraitTopStrip engine={engineRef.current} />}
+
+      {/* Letterboxed Game Container — 1920x1080 landscape, 1080x1080
+          square in the portrait world (Y geometry identical). */}
       <div
         ref={stageRef}
         className="relative shadow-2xl bg-slate-950 overflow-hidden"
         style={{
-          width: '1920px',
+          width: portraitActive ? '1080px' : '1920px',
           height: '1080px',
-          transform: `translateY(${-scrollShift}px) scale(${scale})`,
+          transform: `scale(${scale})`,
           transformOrigin: 'center center',
           flexShrink: 0,
         }}
@@ -365,7 +394,7 @@ export default function App() {
         {/* Isolated Canvas for 60fps Game Loop */}
         <canvas
           ref={canvasRef}
-          width={1920}
+          width={portraitActive ? 1080 : 1920}
           height={1080}
           className="absolute inset-0 block w-full h-full"
         />
@@ -425,6 +454,7 @@ export default function App() {
             ) : engineRef.current.mode === 'arcade' ? (
               <ArcadeHUD
                 engine={engineRef.current}
+                portrait={portraitActive}
                 onTogglePause={handleTogglePause}
                 onRestart={handleRestart}
                 onReturnToTitle={handleReturnToTitle}
@@ -432,6 +462,7 @@ export default function App() {
             ) : (
               <GameHUD
                 engine={engineRef.current}
+                portrait={portraitActive}
                 onTogglePause={handleTogglePause}
                 onRestart={handleRestart}
                 onReturnToTitle={handleReturnToTitle}
@@ -577,36 +608,25 @@ export default function App() {
 
       </div>
 
+      {/* Mobile portrait v1: bottom strip below the stage (in-game only).
+          The joystick band starts below it (stageBottom + 48 + 8). */}
+      {portraitActive &&
+        (gameStatus === 'playing' || gameStatus === 'paused' || gameStatus === 'slowmo') &&
+        engineRef.current && <PortraitBottomStrip engine={engineRef.current} />}
+
       {/* Mobile portrait joystick controls: rendered OUTSIDE the scaled
-          stage container, in the letterbox band below the stage, so the
-          buttons stay full-size on a phone. Portrait only; landscape and
-          desktop keep the keyboard + OnscreenControls above. */}
+          stage container, in the band below the stage (portrait: below
+          the bottom strip), so the buttons stay full-size on a phone.
+          Portrait only; landscape and desktop keep the keyboard +
+          OnscreenControls above. */}
       {(gameStatus === 'playing' || gameStatus === 'paused' || gameStatus === 'slowmo') &&
         engineRef.current &&
         isPortrait &&
         stageBottom > 0 && (
           <MobileJoystickControls
             engine={engineRef.current}
-            stageBottom={stageBottom}
-            shift={scrollShift}
+            stageBottom={portraitActive ? stageBottom + 56 : stageBottom}
           />
-        )}
-
-      {/* Temporary portrait scroll-down button: shown only when the
-          joystick band is actually clipped below the visible fold.
-          Tapping shifts the stage + band up so the controls come into
-          view; tapping again restores the layout. */}
-      {(gameStatus === 'playing' || gameStatus === 'paused' || gameStatus === 'slowmo') &&
-        isPortrait &&
-        scrollOverflow > 20 && (
-          <button
-            onClick={() => setScrollShift((s) => (s > 0 ? 0 : scrollOverflow))}
-            className="absolute top-2 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-full bg-slate-900/85 border border-cyan-400/60 text-cyan-300 text-sm font-bold tracking-wide shadow-lg active:scale-95 transition-all cursor-pointer font-['Chakra_Petch']"
-            style={{ touchAction: 'manipulation' }}
-            aria-label={scrollShift > 0 ? '위로 스크롤' : '아래로 스크롤'}
-          >
-            {scrollShift > 0 ? '위로 ↑' : '아래로 ↓'}
-          </button>
         )}
     </div>
   );

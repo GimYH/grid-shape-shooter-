@@ -385,4 +385,13 @@ export class ProjectileManager {
   public clear() {
     this.projectiles = [];
   }
+
+  // Mobile portrait rotation: the board origin moves sideways, so every
+  // in-flight projectile shifts by the same delta and keeps its board
+  // position. Cells are relative offsets from the anchor, so only the
+  // anchor x moves.
+  public shiftAll(dx: number) {
+    if (dx === 0) return;
+    for (const p of this.projectiles) p.x += dx;
+  }
 }

@@ -4,10 +4,9 @@ import { Crosshair, Zap, Wind, Trash2 } from 'lucide-react';
 
 interface MobileJoystickControlsProps {
   engine: GameEngine;
-  /** Bottom edge of the 16:9 stage container, in px from the viewport top. */
+  /** Top edge of the joystick band, in px from the viewport top
+      (stage bottom in landscape; bottom-strip bottom in portrait). */
   stageBottom: number;
-  /** Px the stage + band are shifted up by the scroll-down button. */
-  shift?: number;
 }
 
 // Joystick deadzone on stick deflection (matches the gamepad 0.3 style
@@ -29,7 +28,6 @@ const JOYSTICK_DEADZONE = 0.15;
 export const MobileJoystickControls: React.FC<MobileJoystickControlsProps> = ({
   engine,
   stageBottom,
-  shift = 0,
 }) => {
   const bandRef = React.useRef<HTMLDivElement | null>(null);
   const [bandHeight, setBandHeight] = React.useState(0);
@@ -44,6 +42,11 @@ export const MobileJoystickControls: React.FC<MobileJoystickControlsProps> = ({
   const baseR = bandHeight > 0 ? Math.max(44, Math.min(62, (bandHeight - 36) / 2)) : 62;
   const knobR = Math.round(baseR * 0.45);
   const maxDrag = Math.round(baseR * 0.78);
+
+  // Mobile portrait v1: a short band (near-square window) gets compact
+  // buttons and no hint line instead of clipping — the stage is never
+  // shrunk to make room.
+  const compact = bandHeight > 0 && bandHeight < 170;
 
   // Measure the letterbox band height (stage bottom -> viewport bottom).
   React.useEffect(() => {
@@ -126,16 +129,18 @@ export const MobileJoystickControls: React.FC<MobileJoystickControlsProps> = ({
     <div
       ref={bandRef}
       className="absolute left-0 right-0 z-20 select-none font-['Chakra_Petch']"
-      style={{ top: stageBottom - shift, bottom: shift, touchAction: 'none' }}
+      style={{ top: stageBottom, bottom: 0, touchAction: 'none' }}
     >
       {/* Hint line */}
-      <div className="absolute top-1 left-0 right-0 text-center pointer-events-none">
-        <span className="text-[11px] font-semibold text-slate-500 tracking-wide">
-          왼쪽 조그로 이동 · 오른쪽 버튼으로 공격
-        </span>
-      </div>
+      {!compact && (
+        <div className="absolute top-1 left-0 right-0 text-center pointer-events-none">
+          <span className="text-[11px] font-semibold text-slate-500 tracking-wide">
+            왼쪽 조그로 이동 · 오른쪽 버튼으로 공격
+          </span>
+        </div>
+      )}
 
-      <div className="absolute inset-0 flex items-stretch justify-between px-3 pb-3 pt-6">
+      <div className={`absolute inset-0 flex items-stretch justify-between px-3 pb-3 ${compact ? 'pt-2' : 'pt-6'}`}>
         {/* Left thumb: floating virtual joystick */}
         <div
           className="relative flex-1"
@@ -193,10 +198,12 @@ export const MobileJoystickControls: React.FC<MobileJoystickControlsProps> = ({
               engine.handlePlayerDiscard(1);
             }}
             onContextMenu={(e) => e.preventDefault()}
-            className="w-14 h-14 min-w-14 min-h-14 rounded-full bg-purple-500/25 border border-purple-400/80 flex flex-col items-center justify-center text-purple-300 shadow-lg shadow-purple-950/50 active:scale-95 transition-all cursor-pointer"
+            className={`min-w-14 min-h-14 rounded-full bg-purple-500/25 border border-purple-400/80 flex flex-col items-center justify-center text-purple-300 shadow-lg shadow-purple-950/50 active:scale-95 transition-all cursor-pointer ${
+              compact ? 'w-12 h-12' : 'w-14 h-14'
+            }`}
             aria-label="타일 버리기"
           >
-            <Trash2 className="w-5 h-5" />
+            <Trash2 className={compact ? 'w-4 h-4' : 'w-5 h-5'} />
             <span className="text-[9px] font-bold mt-0.5">버리기 {engine.player.discardStacks}/3</span>
           </button>
 
@@ -207,14 +214,16 @@ export const MobileJoystickControls: React.FC<MobileJoystickControlsProps> = ({
               engine.handlePlayerDash(1);
             }}
             onContextMenu={(e) => e.preventDefault()}
-            className={`w-14 h-14 min-w-14 min-h-14 rounded-full flex flex-col items-center justify-center border transition-all active:scale-95 cursor-pointer ${
+            className={`min-w-14 min-h-14 rounded-full flex flex-col items-center justify-center border transition-all active:scale-95 cursor-pointer ${
+              compact ? 'w-12 h-12' : 'w-14 h-14'
+            } ${
               dashReady
                 ? 'bg-emerald-500/25 border-emerald-400 text-emerald-300 shadow-lg shadow-emerald-950/60'
                 : 'bg-slate-900/60 border-slate-700 text-slate-400'
             }`}
             aria-label="대시"
           >
-            <Wind className="w-5 h-5" />
+            <Wind className={compact ? 'w-4 h-4' : 'w-5 h-5'} />
             <span className="text-[9px] font-bold mt-0.5">
               {dashReady ? '대시' : `${engine.player.dashCooldownRemaining.toFixed(1)}초`}
             </span>
@@ -227,14 +236,16 @@ export const MobileJoystickControls: React.FC<MobileJoystickControlsProps> = ({
               engine.handlePlayerSkill(1);
             }}
             onContextMenu={(e) => e.preventDefault()}
-            className={`w-16 h-16 min-w-16 min-h-16 rounded-full flex flex-col items-center justify-center border transition-all active:scale-95 cursor-pointer ${
+            className={`min-w-16 min-h-16 rounded-full flex flex-col items-center justify-center border transition-all active:scale-95 cursor-pointer ${
+              compact ? 'w-12 h-12' : 'w-16 h-16'
+            } ${
               skillReady
                 ? 'bg-amber-500/25 border-amber-400 text-amber-300 shadow-lg shadow-amber-950/50'
                 : 'bg-slate-900/60 border-slate-700 text-slate-400'
             }`}
             aria-label="스킬"
           >
-            <Zap className="w-6 h-6" />
+            <Zap className={compact ? 'w-5 h-5' : 'w-6 h-6'} />
             <span className="text-[10px] font-bold mt-0.5">
               {skillReady ? '스킬' : `${engine.player.skillCooldownRemaining.toFixed(1)}초`}
             </span>
@@ -247,10 +258,12 @@ export const MobileJoystickControls: React.FC<MobileJoystickControlsProps> = ({
               engine.handlePlayerLaunch(1);
             }}
             onContextMenu={(e) => e.preventDefault()}
-            className="w-20 h-20 min-w-20 min-h-20 rounded-2xl bg-gradient-to-b from-cyan-400 to-cyan-600 text-slate-950 font-black flex flex-col items-center justify-center shadow-xl shadow-cyan-500/50 active:scale-95 transition-all cursor-pointer border border-cyan-200"
+            className={`min-w-20 min-h-20 rounded-2xl bg-gradient-to-b from-cyan-400 to-cyan-600 text-slate-950 font-black flex flex-col items-center justify-center shadow-xl shadow-cyan-500/50 active:scale-95 transition-all cursor-pointer border border-cyan-200 ${
+              compact ? 'w-16 h-16' : 'w-20 h-20'
+            }`}
             aria-label="발사"
           >
-            <Crosshair className="w-8 h-8 text-slate-950 animate-pulse" />
+            <Crosshair className={`text-slate-950 animate-pulse ${compact ? 'w-6 h-6' : 'w-8 h-8'}`} />
             <span className="text-xs font-black mt-0.5 tracking-wider">발사</span>
           </button>
         </div>

@@ -28,6 +28,9 @@ interface ArcadeHUDProps {
   onTogglePause: () => void;
   onRestart: () => void;
   onReturnToTitle: () => void;
+  // Mobile portrait layout v1: in-stage parts only (compact slim bar +
+  // mode banner). Cockpits/records are replaced by the App-level strips.
+  portrait?: boolean;
 }
 
 // 아케이드 3종 전용 HUD: 16:9 3단 레이아웃을 재활용한다.
@@ -38,6 +41,7 @@ export const ArcadeHUD: React.FC<ArcadeHUDProps> = ({
   onTogglePause,
   onRestart,
   onReturnToTitle,
+  portrait = false,
 }) => {
   const player = engine.player;
   const mode = engine.arcadeMode ?? 'mega';
@@ -239,13 +243,15 @@ export const ArcadeHUD: React.FC<ArcadeHUDProps> = ({
           className="flex items-center gap-1.5 text-xs font-bold bg-rose-950/70 hover:bg-rose-900/90 text-rose-300 border border-rose-500/50 px-2.5 py-1 rounded-full transition-all cursor-pointer"
         >
           <Home className="w-3.5 h-3.5" />
-          <span>홈으로</span>
+          {!portrait && <span>홈으로</span>}
         </button>
 
-        <div className="h-4 w-px bg-slate-700" />
+        {!portrait && (
+          <>
+            <div className="h-4 w-px bg-slate-700" />
 
-        <span
-          className="text-xs font-black tracking-widest uppercase flex items-center gap-1.5 whitespace-nowrap"
+            <span
+              className="text-xs font-black tracking-widest uppercase flex items-center gap-1.5 whitespace-nowrap"
           style={{ color: modeAccent }}
         >
           {mode === 'mega' ? (
@@ -275,9 +281,11 @@ export const ArcadeHUD: React.FC<ArcadeHUDProps> = ({
           <span className="text-xs font-black tabular-nums whitespace-nowrap px-2 py-0.5 rounded-full border border-cyan-500/50 bg-cyan-950/50 text-cyan-200">
             WAVE {engine.defenseWave} · 생존 {formatArcadeTime(engine.stats.gameDuration)} · 격파 {engine.defenseDestroyed}
           </span>
+            )}
+          </>
         )}
 
-        <div className="h-4 w-px bg-slate-700" />
+        {!portrait && <div className="h-4 w-px bg-slate-700" />}
 
         <button
           onClick={handleMuteToggle}
@@ -372,7 +380,8 @@ export const ArcadeHUD: React.FC<ArcadeHUDProps> = ({
         )}
       </div>
 
-      {/* LEFT: standard craft cockpit (420px) */}
+      {/* LEFT: standard craft cockpit (420px) — hidden in portrait. */}
+      {!portrait && (
       <div className="absolute left-4 top-[72px] bottom-4 w-[420px] flex flex-col pointer-events-auto select-none">
         <div className="crack-bg bg-slate-950/90 border border-cyan-500/50 rounded-3xl p-3 shadow-xl shadow-cyan-950/50 backdrop-blur-md">
           <div className="flex items-center gap-3 mb-2">
@@ -448,8 +457,11 @@ export const ArcadeHUD: React.FC<ArcadeHUDProps> = ({
           </div>
         </div>
       </div>
+      )}
 
-      {/* RIGHT: current run + BEST (420px) */}
+      {/* RIGHT: current run + BEST (420px) — hidden in portrait; the
+          bottom strip shows a one-line BEST instead. */}
+      {!portrait && (
       <div className="absolute right-4 top-[72px] bottom-4 w-[420px] flex flex-col pointer-events-auto select-none">
         <div className="crack-bg bg-slate-950/90 border border-amber-500/50 rounded-3xl p-3 shadow-xl shadow-amber-950/50 backdrop-blur-md">
           <div className="flex items-center gap-2 mb-1">
@@ -503,6 +515,7 @@ export const ArcadeHUD: React.FC<ArcadeHUDProps> = ({
           </p>
         </div>
       </div>
+      )}
     </div>
   );
 };

@@ -26,6 +26,10 @@ interface GameHUDProps {
   onTogglePause: () => void;
   onRestart: () => void;
   onReturnToTitle: () => void;
+  // Mobile portrait layout v1: slim in-stage parts only (compact slim
+  // bar, shrink timer, action icons, 1-7 strip). The side cockpits are
+  // replaced by the App-level top/bottom strips.
+  portrait?: boolean;
 }
 
 // v2.2: 1920x1080 three-column cockpit HUD. Left 420px = P1 cockpit,
@@ -36,6 +40,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   onTogglePause,
   onRestart,
   onReturnToTitle,
+  portrait = false,
 }) => {
   const player = engine.player;
   const player2 = engine.player2;
@@ -238,12 +243,14 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           className="flex items-center gap-1.5 text-xs font-bold bg-rose-950/70 hover:bg-rose-900/90 text-rose-300 border border-rose-500/50 px-2.5 py-1 rounded-full transition-all cursor-pointer"
         >
           <Home className="w-3.5 h-3.5" />
-          <span>홈으로</span>
+          {!portrait && <span>홈으로</span>}
         </button>
 
-        <div className="h-4 w-px bg-slate-700" />
+        {!portrait && (
+          <>
+            <div className="h-4 w-px bg-slate-700" />
 
-        <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2">
           {enemy.isBoss && !isMulti ? (
             <span className="flex items-center gap-1.5 text-xs font-black tracking-wider text-rose-400 uppercase animate-pulse whitespace-nowrap">
               <Crown className="w-4 h-4 text-amber-400" />
@@ -265,9 +272,11 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               {stageInfo?.nameKo || `STAGE ${engine.currentStage}/30`}
             </span>
           )}
-        </div>
+            </div>
+          </>
+        )}
 
-        <div className="h-4 w-px bg-slate-700" />
+        {!portrait && <div className="h-4 w-px bg-slate-700" />}
 
         {/* v3.0 Phase 2 Zone 2: the shrink timer moved out of the slim
             bar — it now sits big at the right end of the neutral zone. */}
@@ -299,7 +308,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           </>
         )}
 
-        <div className="h-4 w-px bg-slate-700" />
+        {!portrait && <div className="h-4 w-px bg-slate-700" />}
 
         <button
           onClick={handleMuteToggle}
@@ -326,10 +335,9 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         </button>
       </div>
 
-      {/* LEFT: P1 cockpit (420px) — v3.0 Phase 2 Zone 3: portrait,
-          passive text, action cards, cluster preview and the key guide
-          are gone. Only the numeric HP/core readout + class chip stay;
-          cooldowns live in the board-corner icon row below. */}
+      {/* LEFT: P1 cockpit (420px) — hidden in portrait; the App-level
+          top/bottom strips carry the same numbers. */}
+      {!portrait && (
       <div className="absolute left-4 top-[72px] bottom-4 w-[420px] flex flex-col pointer-events-auto select-none">
         <div className="crack-bg bg-slate-950/90 border border-cyan-500/50 rounded-3xl p-3 shadow-xl shadow-cyan-950/50 backdrop-blur-md">
           <div className="flex items-center justify-between">
@@ -357,10 +365,10 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           </div>
         </div>
       </div>
+      )}
 
-      {/* RIGHT: opponent panel (420px) — v3.0 Phase 2 Zone 3: same
-          trim as the P1 cockpit (no portrait, no passive/trait text, no
-          action cards, no key guide). */}
+      {/* RIGHT: opponent panel (420px) — hidden in portrait. */}
+      {!portrait && (
       <div className="absolute right-4 top-[72px] bottom-4 w-[420px] flex flex-col pointer-events-auto select-none">
         {isLocal2P && player2 ? (
           <div className="crack-bg bg-slate-950/90 border border-red-500/50 rounded-3xl p-3 shadow-xl shadow-red-950/50 backdrop-blur-md">
@@ -448,11 +456,14 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         )}
         {isLocal2P && player2 && comboBlock(engine.combo2Count, engine.combo2Timer, engine.combo2Multiplier, 'P2')}
       </div>
+      )}
 
       {/* v3.0 Phase 2 Zone 2: shrink timer — one big MM:SS number at the
           right end of the neutral zone (y 404-636, above the cut-in band
-          at 455+). Red pulse + one warning line during 80-90s. */}
-      <div className="absolute pointer-events-none select-none" style={{ left: 1300, top: 408, width: 196 }}>
+          at 455+). Red pulse + one warning line during 80-90s.
+          Portrait: centered at the top of the neutral zone instead —
+          the right edge is the cut-in's spot in the 1080 world. */}
+      <div className="absolute pointer-events-none select-none" style={{ left: portrait ? 442 : 1300, top: 408, width: 196 }}>
         <div
           className={`text-right font-black tabular-nums leading-none ${
             shrinkPhase === 'warning'
@@ -478,8 +489,9 @@ export const GameHUD: React.FC<GameHUDProps> = ({
 
       {/* v3.0 Phase 2 Zone 2: board-corner action icons — P1 at the
           bottom-left corner of my board (below the core bar, which spans
-          the central 5 columns only). */}
-      <div className="absolute pointer-events-none select-none" style={{ left: 424, top: 990 }}>
+          the central 5 columns only). Portrait: the board's left edge
+          is x=21 in the 1080 world. */}
+      <div className="absolute pointer-events-none select-none" style={{ left: portrait ? 21 : 424, top: 990 }}>
         {actionRow(1)}
       </div>
 
@@ -492,9 +504,10 @@ export const GameHUD: React.FC<GameHUDProps> = ({
       )}
 
       {/* v3.0 Phase 2 Zone 2: 1-7 mini archetype strip — single/boss
-          only, at the bottom-left next to the action icons. */}
+          only, at the bottom-left next to the action icons. Portrait:
+          parked at the board's right edge (1080 - 21 - 248 = 811). */}
       {!isMulti && (
-        <div className="absolute pointer-events-auto select-none flex items-center gap-1" style={{ left: 780, top: 990 }}>
+        <div className="absolute pointer-events-auto select-none flex items-center gap-1" style={{ left: portrait ? 811 : 780, top: 990 }}>
           {ARCHETYPE_LIST.map((arch, idx) => {
             const isSelected = player.archetypeId === arch.id;
             return (
