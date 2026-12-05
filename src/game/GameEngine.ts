@@ -1,13 +1,13 @@
 import { GridBoard, BoardSnapshot, GRID_COLS, GRID_ROWS, TILE_COLORS } from './GridEngine';
 import { PlayerCharacter } from './CharacterController';
-import { AIController } from './AIController';
+import { AIController, findBestSwap } from './AIController';
 import { ProjectileManager } from './ProjectileManager';
 import { ParticleSystem, EffectQuality } from './ParticleSystem';
 import { FrameDefense } from './frameDefense';
 import { CanvasRenderer } from './Renderer';
 import { soundManager } from '../audio/soundManager';
 import { ArchetypeId, Cluster, CoreState, DefeatCause, GameMode, GameStats, ShapeProjectile, ShrinkPhase, ShrinkRect, SkillEffect } from '../types/game';
-import { ARCHETYPES, DEFAULT_CORE_HP, MONOCHROME_ABSORB_COOLDOWN_SEC, MONOCHROME_ABSORB_GAIN, MONOCHROME_ABSORB_REFILL_SEC, MONOCHROME_EMERGENCY_ABSORB_REFILL_SEC, MONOCHROME_SHIELD_MAX, SNIPER_CORE_DMG_MULT, SPEEDSTER_DASH_SPEED_MULT, SPEEDSTER_FIRE_DMG_MULT, TRANSPORTER_SWAP_DMG_MULT } from './archetypes';
+import { ARCHETYPES, DEFAULT_CORE_HP, MONOCHROME_ABSORB_COOLDOWN_SEC, MONOCHROME_ABSORB_GAIN, MONOCHROME_ABSORB_REFILL_SEC, MONOCHROME_EMERGENCY_ABSORB_REFILL_SEC, MONOCHROME_SHIELD_MAX, SNIPER_CORE_DMG_MULT, SPEEDSTER_DASH_SPEED_MULT, SPEEDSTER_FIRE_DMG_MULT, TRANSPORTER_SWAP_BUFF_SEC, TRANSPORTER_SWAP_DMG_MULT } from './archetypes';
 import { STAGES } from './stages';
 import {
   startCampaignRun,
@@ -17,6 +17,7 @@ import {
   CampaignRunState,
 } from './campaign';
 import { NoContinueRecord } from '../types/game';
+import { QA_DRAW_SEC, QaEndCause, QaMatchResult, QaSpeed, qaStepsPerFrame } from './qaSim';
 import { networkManager, NetworkAction } from './NetworkManager';
 import {
   ROYALE_GANGUP_REFILL_MULT,
@@ -101,6 +102,10 @@ export const BEAM_TELEGRAPH_SEC = 0.35;
 // pressed just after stepping off a 3+ cluster still fires it).
 export const INPUT_BUFFER_MS = 100;
 export const LAUNCH_GRACE_MS = 60;
+
+// QA SIM (2026-12-05): QA 모드에서 player.update에 넘기는 빈 키 맵.
+// 플레이어측은 두뇌가 조종하므로 키보드 입력이 이동에 섞이지 않는다.
+const QA_EMPTY_KEYS: Record<string, boolean> = {};
 
 // v2.2 Phase 2: countdown phase label from elapsed milliseconds since
 // the countdown started. Exported for headless verification.
@@ -196,6 +201,11 @@ export class GameEngine {
   private peerDisconnectHandled: boolean = false;
 
   public renderer: CanvasRenderer;
+  // Mobile portrait layout v1: true while the world is the 1080x1080
+  // square (single/boss/arcade only). Online, royale and local 2P never
+  // set this — their move sync is world-pixel based, so a different
+  // world width would desync the peer.
+  public portraitLayout: boolean = false;
   public playerBoard: GridBoard;
   public enemyBoard: GridBoard;
   public player: PlayerCharacter;
@@ -209,6 +219,28 @@ export class GameEngine {
   // Unit-ish vector, length 0..1 = stick deflection; null when released.
   // Fed into player.analogMove every frame; P1 only, like touch controls.
   public joystickVector: { x: number; y: number } | null = null;
+
+  // --- QA SIM (2026-12-05): AI vs AI 밸런스 시뮬레이션 ------------------
+  // 양쪽 모두 AI 레벨 3, HP 120, 코어 300 고정으로 28개 매치업 × 5판 =
+  // 140판을 자동 대결한다. playerAI는 플레이어측을 조종하는 두 번째
+  // AIController(두뇌만; 체력·버프·쿨다운은 PlayerCharacter에 산다).
+  // 배속은 rAF 1프레임당 update() 스텝 수. 결과는 onQaMatchEnd 콜백으로
+  // QA 패널에 넘긴다 (패널이 기록하고 다음 판을 시작한다).
+  public playerAI: AIController | null = null;
+  public qaSpeed: QaSpeed = 4;
+  public onQaMatchEnd: ((result: QaMatchResult) => void) | null = null;
+  private qaP1Arch: ArchetypeId = 'lancer';
+  private qaP2Arch: ArchetypeId = 'wave';
+  private qaMatchupIndex: number = 0;
+  private qaGameIndex: number = 0;
+  private qaMatchOver: boolean = false;
+  // QA 전용 적측 콤보(싱글 모드에서는 적 콤보가 안 세지므로 별도 추적;
+  // 데미지에는 곱해지지 않는다 — 싱글 모드와 동일한 데미지 규칙 유지).
+  private qaEnemyComboCount: number = 0;
+  private qaEnemyComboTimer: number = 0;
+  private qaEnemyComboMax: number = 0;
+  // QA 전용: 플레이어가 수축 존에서 입은 피해(적 가한 데미지에서 제외).
+  private qaShrinkDamageTaken: number = 0;
   public gameTime: number = 0;
   // Wall-clock battle start (performance.now ms). BATTLE TIME on the
   // result screen uses this, not gameTime: gameTime only advances inside
@@ -705,7 +737,7 @@ export class GameEngine {
     }
     this.shrinkRect = this.boardRect(this.renderer.playerOriginX, this.renderer.playerOriginY, this.playerBoard);
     this.shrinkRect2 = this.mode === 'royale' ? null : this.boardRect(this.renderer.enemyOriginX, this.renderer.enemyOriginY, this.enemyBoard);
-    this.particleSystem.addFloatingText(960, 500, '수축 존 시작!', '#FF4444', 24);
+    this.particleSystem.addFloatingText(this.centerX(), 500, '수축 존 시작!', '#FF4444', 24);
     soundManager.playBossWarning();
     this.triggerStateUpdate();
   }
@@ -801,6 +833,8 @@ export class GameEngine {
         this.player.hp = Math.max(0, this.player.hp - 1);
         this.player.hitFlashTimer = 0.2;
         this.stats.damageTaken += 1;
+        // QA SIM: 수축 존 피해는 적 가한 데미지에서 제외한다.
+        if (this.mode === 'qa') this.qaShrinkDamageTaken += 1;
       }
     } else {
       this.player.externalSpeedMult = 1.0;
@@ -843,6 +877,55 @@ export class GameEngine {
     this.ctx = canvas.getContext('2d');
     this.setupInputs();
     this.startLoop();
+  }
+
+  // Mobile portrait layout v1: switch the renderer world between the
+  // 1920x1080 landscape world and the 1080x1080 portrait square, and
+  // keep everything on the board. Characters keep their cell and move
+  // to the new cell center (their cell is the gameplay state; the pixel
+  // position is derived). In-flight projectiles and defense meteors
+  // shift by the origin delta. Shrink anchors are re-derived from the
+  // new origins; the shrink rects themselves are recomputed every frame
+  // by updateShrinkRects(). App pauses the battle on rotation, so this
+  // never runs mid-flight at full speed.
+  public setPortraitLayout(active: boolean) {
+    if (this.portraitLayout === active) return;
+    const oldOriginX = this.renderer.playerOriginX;
+    this.portraitLayout = active;
+    this.renderer.setLayout(active ? 1080 : 1920, 1080, active ? 'portrait' : 'landscape');
+    const dx = this.renderer.playerOriginX - oldOriginX;
+    const stepX = this.renderer.cellW + this.renderer.gap;
+    const stepY = this.renderer.cellH + this.renderer.gap;
+    const recenter = (
+      c: { x: number; y: number; currentCol: number; currentRow: number; targetX?: number; targetY?: number },
+      originX: number,
+      originY: number
+    ) => {
+      const nx = originX + c.currentCol * stepX + this.renderer.cellW / 2;
+      const ny = originY + c.currentRow * stepY + this.renderer.cellH / 2;
+      c.x = nx;
+      c.y = ny;
+      if (c.targetX !== undefined) c.targetX = nx;
+      if (c.targetY !== undefined) c.targetY = ny;
+    };
+    recenter(this.player, this.renderer.playerOriginX, this.renderer.playerOriginY);
+    recenter(this.enemy, this.renderer.enemyOriginX, this.renderer.enemyOriginY);
+    if (this.player2) recenter(this.player2, this.renderer.enemyOriginX, this.renderer.enemyOriginY);
+    this.projectileMgr.shiftAll(dx);
+    for (const m of this.defenseMeteors) m.x += dx;
+    if (this.shrinkAnchor) {
+      this.shrinkAnchor = this.boardCenterAnchor(this.renderer.playerOriginX, this.renderer.playerOriginY);
+    }
+    if (this.shrinkAnchor2) {
+      this.shrinkAnchor2 = this.boardCenterAnchor(this.renderer.enemyOriginX, this.renderer.enemyOriginY);
+    }
+  }
+
+  // Canvas center X: 960 in the landscape world, 540 in the portrait
+  // square. Center-anchored canvas text (countdown, floating banners)
+  // uses this instead of a hardcoded 960.
+  private centerX(): number {
+    return this.renderer.canvasWidth / 2;
   }
 
   public destroy() {
@@ -996,6 +1079,8 @@ export class GameEngine {
     this.peerDisconnectHandled = false;
     this.resetRoyaleState();
     this.arcadeMode = null;
+    this.playerAI = null;
+    this.onQaMatchEnd = null;
     this.mode = mode;
     this.status = 'playing';
     this.gameTime = 0;
@@ -1102,6 +1187,8 @@ export class GameEngine {
     this.peerDisconnectHandled = false;
     this.resetRoyaleState();
     this.arcadeMode = null;
+    this.playerAI = null;
+    this.onQaMatchEnd = null;
     this.comboCount = 0;
     this.comboTimer = 0;
     this.comboMax = 0;
@@ -1165,7 +1252,7 @@ export class GameEngine {
       if (this.status === 'playing' && !this.peerDisconnectHandled) {
         this.peerDisconnectHandled = true;
         this.beginSlowmo('victory');
-        this.particleSystem.addFloatingText(960, 540, 'OPPONENT DISCONNECTED!', '#FF3366', 22);
+        this.particleSystem.addFloatingText(this.centerX(), 540, 'OPPONENT DISCONNECTED!', '#FF3366', 22);
         soundManager.playVictory();
         this.triggerStateUpdate();
       }
@@ -1197,6 +1284,8 @@ export class GameEngine {
     this.peerDisconnectHandled = false;
     this.resetRoyaleState();
     this.arcadeMode = null;
+    this.playerAI = null;
+    this.onQaMatchEnd = null;
     this.royalePlayers = players.map((p) => ({ ...p, targetingIds: [...p.targetingIds] }));
     this.royaleMyId = myId;
     this.royaleAliveCount = this.royalePlayers.filter((p) => p.alive).length;
@@ -1266,6 +1355,8 @@ export class GameEngine {
     this.boardSyncPending = false;
     this.peerDisconnectHandled = false;
     this.resetRoyaleState();
+    this.playerAI = null;
+    this.onQaMatchEnd = null;
     this.mode = 'arcade';
     this.arcadeMode = mode;
     this.currentStage = 1;
@@ -1324,6 +1415,216 @@ export class GameEngine {
     this.arcadeResult = null;
     soundManager.playSwitch();
     this.triggerStateUpdate();
+  }
+
+  // --- QA SIM (2026-12-05): AI vs AI 밸런스 시뮬레이션 -------------------
+  // 한 판 시작: 양쪽 HP 120, 코어 300, AI 레벨 3, 스테이지 보정 없음.
+  // 카운트다운·슬로모 없이 바로 시작하고, 결과는 finishQaMatch에서
+  // onQaMatchEnd 콜백으로 패널에 넘긴다.
+  public startQaMatch(p1Arch: ArchetypeId, p2Arch: ArchetypeId, matchupIndex: number = 0, gameIndex: number = 0) {
+    this.isOnline = false;
+    this.onlineRole = 'p1';
+    this.onlineRoomCode = null;
+    this.networkSyncTimer = 0;
+    this.boardSyncTimer = 0;
+    this.boardHashStreak = 0;
+    this.boardSyncPending = false;
+    this.peerDisconnectHandled = false;
+    this.resetRoyaleState();
+    this.arcadeMode = null;
+    this.mode = 'qa';
+    this.status = 'playing';
+    this.gameTime = 0;
+    this.battleStartAt = performance.now();
+    this.pauseAccum = 0;
+    this.pausedAt = 0;
+    this.campaignRun = null;
+    this.lastNoContinue = null;
+    this.renderer.stageId = 1;
+    this.beginBattle();
+    // QA: 시작 카운트다운 생략 (바로 대결 시작).
+    this.countdownEndAt = 0;
+    this.currentStage = 1;
+
+    this.qaP1Arch = p1Arch;
+    this.qaP2Arch = p2Arch;
+    this.qaMatchupIndex = matchupIndex;
+    this.qaGameIndex = gameIndex;
+    this.qaMatchOver = false;
+    this.qaEnemyComboCount = 0;
+    this.qaEnemyComboTimer = 0;
+    this.qaEnemyComboMax = 0;
+    this.qaShrinkDamageTaken = 0;
+
+    this.comboCount = 0;
+    this.comboTimer = 0;
+    this.comboMax = 0;
+    this.combo2Count = 0;
+    this.combo2Timer = 0;
+    this.combo2Max = 0;
+
+    // 코어 300/300 고정 (resetCores는 스테이지 1 기준 240을 넣으므로
+    // 바로 덮어쓴다 — 수축·붕괴 판정은 maxHp 기준으로 동일하게 돈다).
+    this.resetCores();
+    this.playerCore = { hp: DEFAULT_CORE_HP, maxHp: DEFAULT_CORE_HP, collapsed: false, crack: 0 };
+    this.enemyCore = { hp: DEFAULT_CORE_HP, maxHp: DEFAULT_CORE_HP, collapsed: false, crack: 0 };
+
+    this.stats = {
+      damageDealt: 0,
+      damageTaken: 0,
+      shapesLaunched: 0,
+      tilesDiscarded: 0,
+      clashesWon: 0,
+      maxClusterSize: 0,
+      maxCombo: 0,
+      gameDuration: 0,
+      currentStage: 1,
+    };
+
+    this.playerBoard.reset();
+    this.enemyBoard.reset();
+    this.projectileMgr.clear();
+    this.particleSystem.clear();
+
+    const pStartX = this.renderer.playerOriginX + (GRID_COLS * (this.renderer.cellW + this.renderer.gap)) / 2;
+    const pStartY = this.renderer.playerOriginY + (GRID_ROWS * (this.renderer.cellH + this.renderer.gap)) / 2;
+    this.player.reset(pStartX, pStartY);
+    this.player.setArchetype(p1Arch);
+    this.player2 = null;
+
+    // 플레이어측 두뇌: 두 번째 AIController. 체력·버프·쿨다운은
+    // PlayerCharacter에 살고, 두뇌는 위치·판단만 맡는다.
+    if (!this.playerAI) {
+      this.playerAI = new AIController(pStartX, pStartY);
+    }
+    this.playerAI.side = 'player';
+    this.playerAI.onSkill = (id) => this.handlePlayerAISkill(id);
+    this.playerAI.resetForQa(pStartX, pStartY, p1Arch);
+
+    const eStartX = this.renderer.enemyOriginX + (GRID_COLS * (this.renderer.cellW + this.renderer.gap)) / 2;
+    const eStartY = this.renderer.enemyOriginY + (GRID_ROWS * (this.renderer.cellH + this.renderer.gap)) / 2;
+    this.enemy.side = 'enemy';
+    this.enemy.onSkill = undefined;
+    this.enemy.resetForQa(eStartX, eStartY, p2Arch);
+
+    this.triggerStateUpdate();
+  }
+
+  // QA 실행 중지: 콜백을 끊고 타이틀로 돌아간다 (진행 중인 판의 결과는
+  // 버려진다 — 재개하면 그 판부터 다시 돈다).
+  public stopQa() {
+    this.onQaMatchEnd = null;
+    this.playerAI = null;
+    this.qaMatchOver = false;
+    this.returnToTitle();
+  }
+
+  // QA 한 판 종료: 결과를 패널 콜백으로 넘긴다. 슬로모·결과 모달을
+  // 거치지 않는다. 콜백이 다음 판을 바로 시작하거나 실행을 멈춘다.
+  // (콜백이 없으면 — 패널이 닫힌 경우 — qaMatchOver가 같은 판의
+  // 중복 기록을 막는다.)
+  private finishQaMatch(winner: 'p1' | 'p2' | 'draw', cause: QaEndCause) {
+    if (this.status !== 'playing' || this.qaMatchOver) return;
+    this.qaMatchOver = true;
+    const result: QaMatchResult = {
+      matchupIndex: this.qaMatchupIndex,
+      gameIndex: this.qaGameIndex,
+      p1: this.qaP1Arch,
+      p2: this.qaP2Arch,
+      winner,
+      winnerArch: winner === 'draw' ? null : winner === 'p1' ? this.qaP1Arch : this.qaP2Arch,
+      cause,
+      durationSec: Math.round(this.gameTime * 10) / 10,
+      p1Damage: this.stats.damageDealt,
+      // damageTaken에는 수축 존 피해가 섞여 있어 빼준다 (투사체만 집계).
+      p2Damage: Math.max(0, this.stats.damageTaken - this.qaShrinkDamageTaken),
+      p1MaxCombo: this.comboMax,
+      p2MaxCombo: this.qaEnemyComboMax,
+      endedAt: new Date().toISOString(),
+    };
+    this.onQaMatchEnd?.(result);
+  }
+
+  // QA: 플레이어측 두뇌 1프레임 구동. 두뇌의 체력·실드·스택 상태를
+  // PlayerCharacter에서 동기화한 뒤 판단하게 하고, 두뇌 위치를
+  // 플레이어에 복사한다 (이후 player.update가 타이머·넉백을 처리한다).
+  private runPlayerAI(dt: number) {
+    const brain = this.playerAI;
+    if (!brain) return;
+    brain.hp = this.player.hp;
+    brain.shield = this.player.shield;
+    brain.discardStacks = this.player.discardStacks;
+    brain.moveToCenter = this.shrinkPhase === 'warning';
+    brain.coreCrisis = this.playerCore.collapsed;
+    brain.update(
+      dt,
+      this.renderer.playerOriginX,
+      this.renderer.playerOriginY,
+      this.renderer.cellW,
+      this.renderer.cellH,
+      this.renderer.gap,
+      this.playerBoard,
+      this.projectileMgr.projectiles,
+      this.particleSystem,
+      this.handlePlayerAILaunch,
+      () => {
+        this.enqueueBeam('player', this.player.currentCol);
+      },
+      { col: this.enemy.currentCol, row: this.enemy.currentRow }
+    );
+    this.player.x = brain.x;
+    this.player.y = brain.y;
+  }
+
+  // 두뇌 위치를 플레이어에 동기화 (발사·스킬이 두뇌가 선 자리를 읽게).
+  private syncPlayerFromBrain() {
+    const brain = this.playerAI;
+    if (!brain) return;
+    this.player.x = brain.x;
+    this.player.y = brain.y;
+    this.player.currentCol = brain.currentCol;
+    this.player.currentRow = brain.currentRow;
+  }
+
+  // 두뇌의 발사 콜백: 두뇌가 선 클러스터를 플레이어 발사 경로로 쏜다
+  // (모노크롬 흡수·버프·통계까지 정상 모드와 동일한 경로).
+  private handlePlayerAILaunch = (_cluster: Cluster) => {
+    if (this.status !== 'playing' || !this.playerAI) return;
+    this.syncPlayerFromBrain();
+    this.handlePlayerLaunch(1, false);
+  };
+
+  // 두뇌의 스킬 콜백: 플레이어 스킬 경로로 실행한다.
+  // 트랜스포터만 예외 — 플레이어 스킬은 두 번 눌러 잡고·맞바꾸는
+  // 방식이라 두뇌의 한 번 판단으로는 스왑이 안 된다. 적 AI와 똑같이
+  // 최적 스왑을 즉시 실행한다 (보드·버프·쿨다운 동일).
+  private handlePlayerAISkill = (id: ArchetypeId): boolean => {
+    if (this.status !== 'playing' || this.isCountingDown() || !this.playerAI) return false;
+    this.syncPlayerFromBrain();
+    if (id === 'transporter') {
+      const swap = findBestSwap(this.playerBoard, 1);
+      if (!swap) return false;
+      this.playerBoard.swapTiles(swap.a.col, swap.a.row, swap.b.col, swap.b.row);
+      this.particleSystem.addFloatingText(this.player.x, this.player.y - 30, 'QUANTUM SWAP!', '#B57EDC', 16);
+      this.particleSystem.addShockwave(this.player.x, this.player.y, 80, '#B57EDC');
+      soundManager.playSkill('transporter');
+      this.player.swapBuffRemaining = TRANSPORTER_SWAP_BUFF_SEC;
+      this.player.skillCooldownRemaining = ARCHETYPES.transporter.skillCooldown;
+      this.triggerStateUpdate();
+      return true;
+    }
+    return this.handlePlayerSkill(1, false);
+  };
+
+  // QA 전용 적측 콤보 추적: 플레이어 콤보와 같은 규칙(1투사체당 +1,
+  // 4초 유지)으로 세되, 데미지에는 곱하지 않는다 (싱글 모드 규칙 유지).
+  private qaTrackEnemyCombo(p: ShapeProjectile) {
+    if (countsForCombo(p.archetypeId, p.cells.length, p.isBeam) && !p.comboAwarded) {
+      p.comboAwarded = true;
+      this.qaEnemyComboCount++;
+      this.qaEnemyComboTimer = 4.0;
+      this.qaEnemyComboMax = Math.max(this.qaEnemyComboMax, this.qaEnemyComboCount);
+    }
   }
 
   private resetArcadeState(mode: ArcadeModeId) {
@@ -1987,6 +2288,8 @@ export class GameEngine {
 
   // v2.2 Phase 2: portrait cut-in (skill cast / combo 7+ / boss awakening).
   public showCutin(portrait: ArchetypeId, label: string, ms: number) {
+    // QA SIM: 연출 생략 — 컷인은 그리지 않는다.
+    if (this.mode === 'qa') return;
     this.cutin = { portrait, label, until: performance.now() + ms, durationMs: ms };
   }
 
@@ -2478,7 +2781,16 @@ export class GameEngine {
           // buffer is flushed during the hitstop itself.)
           this.updateCharactersDuringHitstop(dt);
         } else {
-          this.update(dt);
+          // QA SIM: 배속 — 1프레임당 update()를 qaSpeed번 스텝한다.
+          // dt는 기존 클램프 규칙 그대로라 게임 시간·수축 존·AI
+          // 타이머가 배속과 일관되게 흐른다. 렌더링은 프레임당 1회.
+          // (한 판이 끝나면 finishQaMatch 콜백이 다음 판을 시작하거나
+          // 실행을 멈추므로, 매 스텝마다 status를 다시 확인한다.)
+          const steps = this.mode === 'qa' ? qaStepsPerFrame(this.qaSpeed) : 1;
+          for (let s = 0; s < steps; s++) {
+            if (this.status !== 'playing') break;
+            this.update(dt);
+          }
         }
       } else if (this.status === 'slowmo') {
         // v2.2 Phase 2: decisive-moment slow motion — the world keeps
@@ -2663,7 +2975,7 @@ export class GameEngine {
       if (!networkManager.isConnected) {
         this.peerDisconnectHandled = true;
         this.beginSlowmo('defeat', 'CONNECTION LOST');
-        this.particleSystem.addFloatingText(960, 540, 'CONNECTION LOST', '#FF3366', 22);
+        this.particleSystem.addFloatingText(this.centerX(), 540, 'CONNECTION LOST', '#FF3366', 22);
         soundManager.playDefeat();
         this.triggerStateUpdate();
         return;
@@ -2671,7 +2983,7 @@ export class GameEngine {
       if (!networkManager.opponentConnected) {
         this.peerDisconnectHandled = true;
         this.beginSlowmo('victory');
-        this.particleSystem.addFloatingText(960, 540, 'OPPONENT DISCONNECTED!', '#FF3366', 22);
+        this.particleSystem.addFloatingText(this.centerX(), 540, 'OPPONENT DISCONNECTED!', '#FF3366', 22);
         soundManager.playVictory();
         this.triggerStateUpdate();
         return;
@@ -2681,7 +2993,7 @@ export class GameEngine {
       if (!networkManager.isConnected) {
         this.peerDisconnectHandled = true;
         this.beginSlowmo('defeat', 'CONNECTION LOST');
-        this.particleSystem.addFloatingText(960, 540, 'CONNECTION LOST', '#FF3366', 22);
+        this.particleSystem.addFloatingText(this.centerX(), 540, 'CONNECTION LOST', '#FF3366', 22);
         soundManager.playDefeat();
         this.triggerStateUpdate();
         return;
@@ -2701,7 +3013,7 @@ export class GameEngine {
       // never covers either board. It rises ~31px over its 0.9s life
       // (35px/s), ending at ~468 — clear of the watermark (baseline 525)
       // and both boards (enemy bottom 384, player top 656).
-      this.particleSystem.addFloatingText(960, 500, '10초 후 수축 존 시작! (중앙으로 모여라!)', '#FF4444', 22);
+      this.particleSystem.addFloatingText(this.centerX(), 500, '10초 후 수축 존 시작! (중앙으로 모여라!)', '#FF4444', 22);
       this.triggerStateUpdate();
     }
     if (!this.isArcade && this.shrinkPhase === 'warning' && this.gameTime >= 90) {
@@ -2882,11 +3194,17 @@ export class GameEngine {
       // Offline mode. In local 2P both characters are driven from the
       // keyboard (P1 WASD, P2 Arrows); the old code ran updateRemote on
       // P2 here, which left P2 frozen in place.
+      // QA SIM: 플레이어측은 두뇌가 먼저 움직이고, player.update는
+      // 빈 키 맵으로 타이머·넉백만 처리한다. 처리된 위치는 두뇌에
+      // 되돌려준다 (넉백으로 밀린 만큼 두뇌 위치도 따라간다).
+      if (this.mode === 'qa' && this.playerAI) {
+        this.runPlayerAI(dt);
+      }
       const isLocal2P = this.mode === 'multi';
       this.player.analogMove = this.joystickVector;
       this.player.update(
         dt,
-        this.keys,
+        this.mode === 'qa' ? QA_EMPTY_KEYS : this.keys,
         this.renderer.playerOriginX,
         this.renderer.playerOriginY,
         this.renderer.cellW,
@@ -2895,6 +3213,10 @@ export class GameEngine {
         this.playerBoard,
         isLocal2P
       );
+      if (this.mode === 'qa' && this.playerAI) {
+        this.playerAI.x = this.player.x;
+        this.playerAI.y = this.player.y;
+      }
 
       if (this.mode === 'multi' && this.player2) {
         this.player2.update(
@@ -2986,6 +3308,15 @@ export class GameEngine {
       }
     }
 
+    // QA SIM: 적측 콤보 감쇠 (QA 전용 카운터, 4초 유지).
+    if (this.mode === 'qa' && this.qaEnemyComboTimer > 0) {
+      this.qaEnemyComboTimer -= dt;
+      if (this.qaEnemyComboTimer <= 0) {
+        this.qaEnemyComboTimer = 0;
+        this.qaEnemyComboCount = 0;
+      }
+    }
+
     // Check Projectile Impacts (아케이드는 전용 판정으로 대체: 보스·
     // 목표 라인·운석. 적 캐릭터/코어는 존재하지 않는다).
     if (this.isArcade) {
@@ -3020,6 +3351,19 @@ export class GameEngine {
         this.beginSlowmo('defeat', this.player.hp <= 0 ? 'KO' : 'CORE DESTROYED'); // I Lost!
         soundManager.playDefeat();
         this.triggerStateUpdate();
+      }
+    } else if (this.mode === 'qa') {
+      // QA SIM: 한 판 종료 — 슬로모·결과 모달 없이 바로 기록한다.
+      // 180초를 넘기면 무승부 (수축 존이 135초에 완전 폐쇄되므로
+      // 무한정 끌리지 않지만, 혹시 모를 장기전을 끊는 안전장치).
+      if (this.status === 'playing') {
+        if (this.enemy.hp <= 0 || this.enemyCore.hp <= 0) {
+          this.finishQaMatch('p1', this.enemy.hp <= 0 ? 'KO' : 'CORE DESTROYED');
+        } else if (this.player.hp <= 0 || this.playerCore.hp <= 0) {
+          this.finishQaMatch('p2', this.player.hp <= 0 ? 'KO' : 'CORE DESTROYED');
+        } else if (this.gameTime >= QA_DRAW_SEC) {
+          this.finishQaMatch('draw', 'DRAW');
+        }
       }
     } else {
       // Single Mode or Boss Mode
@@ -3113,7 +3457,7 @@ export class GameEngine {
     if (!this.megaBarrier && now >= this.megaGroggyUntil) {
       this.megaBarrier = true;
       this.issueMegaOrder();
-      this.particleSystem.addFloatingText(960, 300, '배리어 재생성!', '#33CCFF', 18);
+      this.particleSystem.addFloatingText(this.centerX(), 300, '배리어 재생성!', '#33CCFF', 18);
       this.triggerStateUpdate();
     }
     // 지령 제한 시간 초과: 레이저 패턴 + 다음 지령.
@@ -3166,7 +3510,7 @@ export class GameEngine {
     this.megaLaserCols = [...cols];
     this.megaLaserFireAt = this.gameTime + MEGA_LASER_TELEGRAPH_SEC;
     this.megaLaserArmed = true;
-    this.particleSystem.addFloatingText(960, 500, '파훼 실패! 레이저 경고!', '#FF2244', 20);
+    this.particleSystem.addFloatingText(this.centerX(), 500, '파훼 실패! 레이저 경고!', '#FF2244', 20);
     soundManager.playBossWarning();
   }
 
@@ -3281,8 +3625,8 @@ export class GameEngine {
           this.megaBarrier = false;
           this.megaGroggyUntil = this.gameTime + MEGA_GROGGY_SEC;
           this.megaOrder = null;
-          this.particleSystem.addShockwave(960, 232, 200, '#FFD166');
-          this.particleSystem.addFloatingText(960, 300, '약점 파훼! 그로기 5초!', '#FFD166', 22);
+          this.particleSystem.addShockwave(this.centerX(), 232, 200, '#FFD166');
+          this.particleSystem.addFloatingText(this.centerX(), 300, '약점 파훼! 그로기 5초!', '#FFD166', 22);
           soundManager.playStageClear();
         }
         this.triggerStateUpdate();
@@ -3322,7 +3666,7 @@ export class GameEngine {
         this.rushMissions.shift();
         this.rushMissions.push(randomRushMission(this.rushOrdersDone));
         this.particleSystem.addFloatingText(
-          960,
+          this.centerX(),
           500,
           `미션 달성! +${gain}점 · +${RUSH_BONUS_SEC.toFixed(1)}초`,
           '#FFD166',
@@ -3789,6 +4133,8 @@ export class GameEngine {
             // 0.3s collapse-push protection) is up, the cell passes through
             // with no hit resolution at all.
             if (this.player.invincibleTimer > 0) continue;
+            // QA SIM: 적측 콤보만 추적한다 (데미지에는 곱하지 않음).
+            if (this.mode === 'qa') this.qaTrackEnemyCombo(p);
             // Second-side combo (local/online 2P and royale incoming
             // only). In local 2P the damage scales with it; online, the
             // attacker's own client is the damage authority for its combo,
@@ -3885,6 +4231,8 @@ export class GameEngine {
             continue;
           }
           if (cellCenterY > boardBottom && col >= 2 && col <= 6) {
+            // QA SIM: 적측 콤보만 추적한다 (데미지에는 곱하지 않음).
+            if (this.mode === 'qa') this.qaTrackEnemyCombo(p);
             let dmg = p.damagePerCell;
             if (this.mode === 'multi' || this.mode === 'royale') {
               // v2.2 balance: a sniper 1-2 cell snipe does not raise the
@@ -3951,6 +4299,8 @@ export class GameEngine {
     this.resetRoyaleState();
     this.arcadeMode = null;
     this.arcadeResult = null;
+    this.playerAI = null;
+    this.onQaMatchEnd = null;
     this.defenseMeteors = [];
     this.megaLaserCols = [];
     this.megaLaserArmed = false;
@@ -3995,9 +4345,15 @@ export class GameEngine {
       // side and desynced the boards.
       if (broadcastRematch) {
         networkManager.requestRematch();
-        this.particleSystem.addFloatingText(960, 540, 'REMATCH REQUESTED - WAITING FOR OPPONENT', '#33CCFF', 20);
+        this.particleSystem.addFloatingText(this.centerX(), 540, 'REMATCH REQUESTED - WAITING FOR OPPONENT', '#33CCFF', 20);
         this.triggerStateUpdate();
       }
+      return;
+    }
+    if (this.mode === 'qa') {
+      // QA SIM: 현재 매치업을 같은 조합으로 다시 돈다 (결과는 아직
+      // 기록되지 않았으므로 재개해도 판수가 어긋나지 않는다).
+      this.startQaMatch(this.qaP1Arch, this.qaP2Arch, this.qaMatchupIndex, this.qaGameIndex);
       return;
     }
     if (this.mode === 'multi') {
@@ -4066,9 +4422,9 @@ export class GameEngine {
       ctx.textBaseline = 'middle';
       ctx.strokeStyle = 'rgba(3, 6, 12, 0.9)';
       ctx.lineWidth = 10;
-      ctx.strokeText(label, 960, 540);
+      ctx.strokeText(label, this.centerX(), 540);
       ctx.fillStyle = label === 'FIGHT!' ? '#FFD166' : '#FFFFFF';
-      ctx.fillText(label, 960, 540);
+      ctx.fillText(label, this.centerX(), 540);
       ctx.restore();
       return;
     }

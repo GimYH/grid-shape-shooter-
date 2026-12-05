@@ -12,6 +12,7 @@ interface TitleScreenProps {
   onSelectArcade: (mode: ArcadeModeId) => void;
   onOpenOnlineModal: () => void;
   onOpenRoyaleModal: () => void;
+  onOpenQa: () => void;
 }
 
 export const TitleScreen: React.FC<TitleScreenProps> = ({
@@ -20,6 +21,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   onSelectArcade,
   onOpenOnlineModal,
   onOpenRoyaleModal,
+  onOpenQa,
 }) => {
   // v3.0 Phase 2: one-click quick entry — last single stage + archetype.
   const quick = useMemo(() => {
@@ -264,6 +266,14 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
           <span>•</span>
           <span className="whitespace-nowrap"><strong className="text-purple-400">[X/E]</strong> 타일 버리기(3스택)</span>
         </div>
+
+        {/* QA SIM: 눈에 띄지 않는 작은 진입 버튼 (AI 대결 시뮬레이션) */}
+        <button
+          onClick={onOpenQa}
+          className="mt-3 text-[11px] font-mono text-slate-600 hover:text-slate-400 tracking-wider cursor-pointer"
+        >
+          QA SIM · AI 대결 시뮬레이션
+        </button>
       </div>
     </div>
   );
