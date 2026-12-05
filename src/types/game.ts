@@ -134,7 +134,7 @@ export interface Shockwave {
   alpha: number;
 }
 
-export type GameMode = 'single' | 'multi' | 'boss' | 'royale' | 'arcade';
+export type GameMode = 'single' | 'multi' | 'boss' | 'royale' | 'arcade' | 'qa';
 
 export type AiLevel = 1 | 2 | 3 | 4 | 5;
 

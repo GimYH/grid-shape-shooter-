@@ -4,7 +4,7 @@ import { ParticleSystem } from './ParticleSystem';
 import { soundManager } from '../audio/soundManager';
 import { STAGES, aiLevelStats } from './stages';
 import { AiLevel } from '../types/game';
-import { ARCHETYPES, DEFAULT_PLAYER_HP, MONOCHROME_SELF_DAMAGE, SPEEDSTER_FIRE_BUFF_SEC, TRANSPORTER_SWAP_BUFF_SEC } from './archetypes';
+import { ARCHETYPES, DEFAULT_CORE_HP, DEFAULT_PLAYER_HP, MONOCHROME_SELF_DAMAGE, SPEEDSTER_FIRE_BUFF_SEC, TRANSPORTER_SWAP_BUFF_SEC } from './archetypes';
 
 // ---------------------------------------------------------------------------
 // v2.3 utility AI: per-archetype weight profiles + smart skill triggers +
@@ -45,6 +45,10 @@ export interface SkillTriggerCtx {
   cellW: number;
   gap: number;
   bestSwap: SwapResult | null;
+  // QA SIM (2026-12-05): which side's projectiles count as incoming
+  // threats. Default 'player' (the enemy AI's view); the player-side QA
+  // brain passes 'enemy'. Optional so existing callers keep compiling.
+  foeOwner?: 'player' | 'enemy';
 }
 
 // Merge per-archetype factor maps by taking the max per factor key
@@ -283,8 +287,11 @@ export function checkSkillTrigger(id: ArchetypeId, ctx: SkillTriggerCtx): boolea
     }
     case 'speedster': {
       // v3.0: a 5+ cell projectile or a beam is closing in on my column.
+      // foeOwner is the side whose projectiles threaten me ('player' for
+      // the enemy AI, 'enemy' for the player-side QA brain).
+      const foeOwner = ctx.foeOwner ?? 'player';
       return ctx.incoming.some((p) => {
-        if (p.owner !== 'player') return false;
+        if (p.owner !== foeOwner) return false;
         const isBeam = p.archetypeId === 'sniper' && p.cells.length <= 1;
         if (!isBeam && p.cells.length < 5) return false;
         const step = ctx.cellW + ctx.gap;
@@ -326,6 +333,18 @@ export class AIController {
   public x: number = 0;
   public y: number = 0;
   public radius: number = 22;
+
+  // QA SIM (2026-12-05): which side this controller fights for. The
+  // enemy AI is 'enemy' (default — existing behavior unchanged); the
+  // player-side QA brain is 'player', which flips the threat assessment
+  // to enemy projectiles and the mirrored Y threshold so the same
+  // utility logic drives both sides.
+  public side: 'player' | 'enemy' = 'enemy';
+  // QA SIM: when set, skill casts go through this hook instead of
+  // executeArchetypeSkill (the player-side brain routes them through
+  // the engine's player skill path so buffs/cooldowns land on the
+  // PlayerCharacter). Return true when the skill actually fired.
+  public onSkill?: (id: ArchetypeId) => boolean;
 
   // v3.0: field defaults are the default character HP (120); setStage
   // overrides them with the stage values in campaign/boss mode.
@@ -557,14 +576,24 @@ export class AIController {
     if (this.decisionTimer <= 0) {
       this.decisionTimer = reactionInterval + Math.random() * 0.2;
 
-      // Threat assessment: incoming player projectiles.
+      // Threat assessment: incoming foe projectiles.
       const threatenedCols = new Set<number>();
       // Core defense: a 6+ cell projectile entering the central 5 columns
       // (0-based 2-6). Set to the column it threatens.
+      // QA SIM: the threat threshold mirrors by side — the enemy AI
+      // watches player projectiles rising to within 86px below its
+      // board; the player-side brain watches enemy projectiles falling
+      // to within 86px above its board.
+      const foeOwner: 'player' | 'enemy' = this.side === 'player' ? 'enemy' : 'player';
+      const threatY =
+        this.side === 'player'
+          ? boardOriginY - 86
+          : boardOriginY + GRID_ROWS * rowStep + 86;
+      const threatApproaching = (py: number) =>
+        this.side === 'player' ? py > threatY : py < threatY;
       let defendCol: number | null = null;
-      const threatY = boardOriginY + GRID_ROWS * rowStep + 86;
       for (const p of incomingProjectiles) {
-        if (p.owner === 'player' && p.y < threatY) {
+        if (p.owner === foeOwner && threatApproaching(p.y)) {
           const isBig = p.cells.length >= 6;
           for (const cell of p.cells) {
             if (cell.destroyed) continue;
@@ -704,11 +733,18 @@ export class AIController {
           cellW,
           gap,
           bestSwap,
+          foeOwner: this.side === 'player' ? 'enemy' : 'player',
         };
         for (const id of this.archetypes) {
           if ((this.skillCooldowns[id] ?? 0) > 0) continue;
           if (!checkSkillTrigger(id, triggerCtx)) continue;
-          if (this.executeArchetypeSkill(id, enemyBoard, particleSystem, boardOriginX, boardOriginY, onBossSniperFire, cellW, gap)) {
+          // QA SIM: the player-side brain routes the cast through the
+          // engine's player skill path (buffs/cooldowns land on the
+          // PlayerCharacter); the enemy AI keeps its direct execution.
+          const fired = this.onSkill
+            ? this.onSkill(id)
+            : this.executeArchetypeSkill(id, enemyBoard, particleSystem, boardOriginX, boardOriginY, onBossSniperFire, cellW, gap);
+          if (fired) {
             this.skillCooldowns[id] = ARCHETYPES[id].skillCooldown;
           }
           break;
@@ -985,5 +1021,53 @@ export class AIController {
     this.targetTile = null;
     this.isBossOverdrive = false;
     this.moveToCenter = false;
+  }
+
+  // QA SIM (2026-12-05): stage-independent setup for one QA match.
+  // Single archetype, AI level 3, HP 120 — no stage values, no boss
+  // flags. Mirrors reset() + the resettable half of setStage() so the
+  // normal stage path is untouched.
+  public resetForQa(startX: number, startY: number, archetype: ArchetypeId) {
+    this.x = startX;
+    this.y = startY;
+    this.stage = 1;
+    this.archetypes = [archetype];
+    this.aiLevel = 3;
+    this.isFinalBoss = false;
+    this.isSectorBoss = false;
+    this.isBoss = false;
+    this.maxHp = DEFAULT_PLAYER_HP;
+    this.hp = DEFAULT_PLAYER_HP;
+    this.displayHp = DEFAULT_PLAYER_HP;
+    this.shield = 0;
+    this.absorbCooldownRemaining = 0;
+    this.overdriveActive = false;
+    this.awakened = false;
+    this.bossCoreHp = DEFAULT_CORE_HP;
+    this.bossCoreMaxHp = DEFAULT_CORE_HP;
+    this.bossComboQueue = [];
+    this.bossComboTimer = 0;
+    this.bossComboAlt = false;
+    this.skillCooldowns = {};
+    this.swapBuffRemaining = 0;
+    this.speedBuffRemaining = 0;
+    this.discardStacks = 3;
+    this.discardRecharge = 0;
+    this.bypassAbsorb = false;
+    this.coreCrisis = false;
+    this.radius = 22;
+    this.slowTimer = 0;
+    this.hitFlashTimer = 0;
+    this.invincibleTimer = 0;
+    this.speedMult = 1.0;
+    this.knockbackX = 0;
+    this.knockbackY = 0;
+    this.launchCooldown = 1.2;
+    this.decisionTimer = 0;
+    this.targetTile = null;
+    this.isBossOverdrive = false;
+    this.moveToCenter = false;
+    this.bossSkillTimer = 5.0;
+    this.bossSkillCycle = 0;
   }
 }
