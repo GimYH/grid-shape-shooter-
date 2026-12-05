@@ -18,6 +18,7 @@ import {
   qaMatchupStats,
   qaMatrix,
   qaWinRates,
+  qaExtendedStats,
   saveQaRun,
 } from '../game/qaSim';
 import { ARCHETYPES } from '../game/archetypes';
@@ -43,7 +44,7 @@ export const QASimPanel: React.FC<QASimPanelProps> = ({ engine, onClose }) => {
   const [run, setRun] = useState<QaRunState | null>(() => loadQaRun());
   const [phase, setPhaseState] = useState<QaPhase>(() => initialPhase(loadQaRun()));
   const [speed, setSpeed] = useState<QaSpeed>(engine.qaSpeed);
-  const [live, setLive] = useState({ gameTime: 0, p1Hp: 0, p2Hp: 0, status: 'title' });
+  const [live, setLive] = useState({ gameTime: 0, p1Hp: 0, p1MaxHp: 130, p2Hp: 0, p2MaxHp: 130, status: 'title' });
 
   const runRef = useRef<QaRunState | null>(run);
   const phaseRef = useRef<QaPhase>(phase);
@@ -180,7 +181,9 @@ export const QASimPanel: React.FC<QASimPanelProps> = ({ engine, onClose }) => {
       setLive({
         gameTime: engine.gameTime,
         p1Hp: engine.player.hp,
+        p1MaxHp: engine.player.maxHp,
         p2Hp: engine.enemy.hp,
+        p2MaxHp: engine.enemy.maxHp,
         status: engine.status,
       });
     }, 500);
@@ -191,6 +194,7 @@ export const QASimPanel: React.FC<QASimPanelProps> = ({ engine, onClose }) => {
   const matrix = qaMatrix(results);
   const winRates = qaWinRates(results);
   const flagged = qaFlaggedArchetypes(winRates);
+  const extended = qaExtendedStats(results);
   const done = results.length;
   const current = phase === 'running' && run ? run.schedule[results.length] : null;
   const archName = (a: string) => ARCHETYPES[a as keyof typeof ARCHETYPES]?.nameKo ?? a;
@@ -210,7 +214,7 @@ export const QASimPanel: React.FC<QASimPanelProps> = ({ engine, onClose }) => {
         </div>
         <p className="text-sm text-slate-400 mb-1 break-keep">
           7개 직업 전 조합(거울전 포함 28개 매치업 × {QA_GAMES_PER_MATCHUP}판 = {QA_TOTAL_GAMES}판). 양쪽 모두 AI 레벨 3,
-          HP 120, 코어 300 고정. 켜놓고 지표만 받아보는 용도입니다.
+          직군별 체력 130/105, 코어 320 고정. 켜놓고 지표만 받아보는 용도입니다.
         </p>
         <p className="text-sm text-amber-300 mb-5 break-keep">
           ⚠ 탭을 켜둔 채로 두세요. 탭이 백그라운드에 가면 실행이 멈춥니다. 결과는 {QA_STORAGE_KEY}에 저장되어
@@ -316,16 +320,30 @@ export const QASimPanel: React.FC<QASimPanelProps> = ({ engine, onClose }) => {
                 <span className="text-sm text-amber-300">일시정지 중 — ESC 또는 재개 버튼으로 계속</span>
               )}
               <span className="text-sm tabular-nums ml-auto">
-                P1 HP {live.p1Hp}/120 · P2 HP {live.p2Hp}/120
+                P1 HP {live.p1Hp}/{live.p1MaxHp} · P2 HP {live.p2Hp}/{live.p2MaxHp}
               </span>
             </div>
             <div className="flex gap-2 mt-3">
               <div className="flex-1 h-2.5 bg-slate-800 rounded-full overflow-hidden">
-                <div className="h-full bg-cyan-400" style={{ width: `${(live.p1Hp / 120) * 100}%` }} />
+                <div className="h-full bg-cyan-400" style={{ width: `${(live.p1Hp / live.p1MaxHp) * 100}%` }} />
               </div>
               <div className="flex-1 h-2.5 bg-slate-800 rounded-full overflow-hidden">
-                <div className="h-full bg-rose-400" style={{ width: `${(live.p2Hp / 120) * 100}%` }} />
+                <div className="h-full bg-rose-400" style={{ width: `${(live.p2Hp / live.p2MaxHp) * 100}%` }} />
               </div>
+            </div>
+          </div>
+        )}
+
+        {/* v3.1 확장 지표 */}
+        {done > 0 && (
+          <div className="mb-6 bg-slate-900/80 border border-slate-800 rounded-2xl px-5 py-4">
+            <h3 className="font-bold text-cyan-300 mb-2">확장 지표 <span className="text-sm font-normal text-slate-400">({extended.games}판 집계)</span></h3>
+            <div className="flex flex-wrap gap-x-8 gap-y-1 text-sm tabular-nums">
+              <span>캐릭터 단발 최대 <b className="text-white">{extended.maxSingleHitPlayer}</b> <span className="text-slate-500">(소프트캡 42)</span></span>
+              <span>코어 단발 최대 <b className="text-white">{extended.maxSingleHitCore}</b> <span className="text-slate-500">(소프트캡 70)</span></span>
+              <span>코어 붕괴율 <b className="text-white">{extended.coreCollapseRate !== null ? `${Math.round(extended.coreCollapseRate * 100)}%` : '—'}</b></span>
+              <span>판당 평균 실드 획득 <b className="text-white">{extended.avgShieldGained !== null ? extended.avgShieldGained.toFixed(1) : '—'}</b></span>
+              <span>판당 평균 발사 <b className="text-white">{extended.avgLaunchesPerMatch !== null ? extended.avgLaunchesPerMatch.toFixed(1) : '—'}</b></span>
             </div>
           </div>
         )}

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { ARCHETYPE_LIST } from '../game/archetypes';
+import { ARCHETYPE_CONFIG } from '../config/balance';
 import { ArchetypeId, GameMode } from '../types/game';
 import { STAGES } from '../game/stages';
 import { Swords, Shield, Zap, Crosshair, Play, Sparkles, Check, ArrowRight } from 'lucide-react';
@@ -152,6 +153,12 @@ export const CharacterSelectModal: React.FC<CharacterSelectModalProps> = ({
                     <span className="text-slate-400">Skill CD:</span>
                     <span className="font-mono font-bold text-amber-300">
                       {arch.skillCooldown}s
+                    </span>
+                  </div>
+                  <div className="mt-1.5 flex items-center justify-between text-[10px]">
+                    <span className="text-slate-400">HP:</span>
+                    <span className="font-mono font-bold text-emerald-300">
+                      {ARCHETYPE_CONFIG[arch.id].hp}
                     </span>
                   </div>
                 </button>

@@ -3,7 +3,7 @@ import { PlayerCharacter } from './CharacterController';
 import { AIController } from './AIController';
 import { ProjectileManager } from './ProjectileManager';
 import { ParticleSystem } from './ParticleSystem';
-import { ARCHETYPES, ARCHETYPE_LIST, MONOCHROME_SHIELD_MAX, SPEEDSTER_FIRE_BUFF_SEC, TRANSPORTER_SWAP_BUFF_SEC } from './archetypes';
+import { ARCHETYPES, ARCHETYPE_LIST, MONOCHROME_SHIELD_MAX } from './archetypes';
 import { STAGES, SECTOR_THEMES } from './stages';
 import { ArchetypeId, CoreState, ShrinkPhase, ShrinkRect, TileColor } from '../types/game';
 import { ARCHETYPE_PORTRAITS } from '../assets/portraits';
@@ -1443,13 +1443,12 @@ export class CanvasRenderer {
       }
       ctx.stroke();
     }
-    // v2.2 balance: launch-buff rings (dashed, fade with the window).
+    // v3.1 launch-buff ring: the transporter swap-link is a next-launch
+    // flag (no timer), so the purple ring is full while armed. The
+    // speedster blink/dash buff rings are deleted with the buffs.
     const buffRings: { color: string; frac: number }[] = [];
     if (swapBuffSec > 0) {
-      buffRings.push({ color: '#B57EDC', frac: Math.min(1, swapBuffSec / TRANSPORTER_SWAP_BUFF_SEC) });
-    }
-    if (speedBuffSec > 0) {
-      buffRings.push({ color: '#FFCC00', frac: Math.min(1, speedBuffSec / SPEEDSTER_FIRE_BUFF_SEC) });
+      buffRings.push({ color: '#B57EDC', frac: 1 });
     }
     buffRings.forEach((ring, i) => {
       ctx.strokeStyle = ring.color;
@@ -1578,13 +1577,15 @@ export class CanvasRenderer {
     ctx.restore();
 
     // v2.2 Phase 2: diegetic HP bar + discard pips + slow wave.
+    // v3.1: the transporter swap ring takes 1 while armed, 0 otherwise
+    // (the speed ring is deleted with the speedster buffs).
     this.renderCharacterHud(
       ctx, player.x, player.y, R,
       player.hp, player.maxHp, player.displayHp, player.shield,
       player.discardStacks, player.slowTimer, time,
       player.isPlayer2 ? player.currentRow === 0 : player.currentRow === GRID_ROWS - 1,
       player.isPlayer2 ? '#F87171' : '#34D399',
-      player.swapBuffRemaining, player.speedBuffRemaining
+      player.swapSpeedArmed ? 1 : 0, 0
     );
   }
 
@@ -2043,13 +2044,15 @@ export class CanvasRenderer {
     ctx.restore();
 
     // v2.2 Phase 2: diegetic HP bar (no discard pips for the AI).
+    // v3.1: the transporter swap ring takes 1 while armed, 0 otherwise
+    // (the speed ring is deleted with the speedster buffs).
     this.renderCharacterHud(
       ctx, enemy.x, enemy.y, R,
       enemy.hp, enemy.maxHp, enemy.displayHp, enemy.shield,
       null, enemy.slowTimer, time,
       enemy.currentRow === 0,
       '#F87171',
-      enemy.swapBuffRemaining, enemy.speedBuffRemaining
+      enemy.swapSpeedArmed ? 1 : 0, 0
     );
   }
 

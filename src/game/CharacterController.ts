@@ -2,13 +2,10 @@ import { ArchetypeId, SkillEffect, TileColor } from '../types/game';
 import {
   ARCHETYPES,
   DEFAULT_PLAYER_HP,
-  MONOCHROME_SELF_DAMAGE,
-  SPEEDSTER_DASH_BUFF_SEC,
   SPEEDSTER_DASH_COOLDOWN,
-  SPEEDSTER_FIRE_BUFF_SEC,
   SPEEDSTER_MOVE_SPEED,
-  TRANSPORTER_SWAP_BUFF_SEC,
 } from './archetypes';
+import { ARCHETYPE_CONFIG, COMBAT_CONFIG, DAMAGE_CONFIG } from '../config/balance';
 import { GridBoard, GRID_COLS, GRID_ROWS } from './GridEngine';
 import { ParticleSystem } from './ParticleSystem';
 import { soundManager } from '../audio/soundManager';
@@ -30,21 +27,19 @@ export class PlayerCharacter {
 
   public archetypeId: ArchetypeId = 'lancer';
   public skillCooldownRemaining: number = 0;
-  // v2.2 balance: launch buff windows (seconds remaining, game time).
-  // Transporter: +15% damage on the first 4+ launch within 1.5s of a swap.
-  // Speedster blink: +20% damage on the first 3+ launch within 1.5s of a
-  // blink. Speedster dash: +10% speed on the first launch within 1.0s of
-  // a dash (dashSpeedBuffRemaining, no ring drawn). Consumed by
-  // GameEngine.handlePlayerLaunch / the AI launch handler; the renderer
-  // draws the buff ring while swap/speed buffs are active.
-  public swapBuffRemaining: number = 0;
-  public speedBuffRemaining: number = 0;
-  public dashSpeedBuffRemaining: number = 0;
+  // v3.1 launch buff: 트랜스포터 스왑 완료 후 다음 발사 1회 탄속 +15%.
+  // 시간제한 타이머가 없다 — 발사 전까지 유지되고 보라색 링으로 표시
+  // 된다 (렌더러가 이 플래그를 읽는다). 발사 시 GameEngine이 소비한다.
+  // 스피드스터 블링크/대시 조건부 버프는 v3.1에서 전부 삭제됐다.
+  public swapSpeedArmed: boolean = false;
 
-  // Hotfix (2026-11-21): monochrome absorb internal cooldown (seconds
-  // remaining, game time). While > 0 an absorb still evaporates the
-  // cluster but grants no shield — stops infinite shield farming.
+  // v3.1: 모노크롬 흡수 후딜 (0.40초). 흡수 실행 시 설정되고, 후딜 중
+  // 흡수는 발동하지 않는다. 구 내부 실드 쿨다운(2.0초)은 삭제됐다.
   public absorbCooldownRemaining: number = 0;
+
+  // v3.1: 저스트 대시(Graze) 대시당 1회 제한. performDash에서 false로
+  // 리셋되고, tryJustDodge가 보상을 1회만 지급한다.
+  public justDodgeTriggered: boolean = false;
 
   public currentCol: number = 3;
   public currentRow: number = 2;
@@ -58,6 +53,9 @@ export class PlayerCharacter {
   public grabbedTileColor: TileColor | null = null; // Transporter
   public grabbedPos: { col: number; row: number } | null = null;
   public overdriveActive: boolean = false; // Monochrome
+  // v3.1: Blood Overdrive 지속 시간 (3.0초). update()가 0이 되면
+  // overdriveActive를 끈다. 구 1회 발사 소모 규칙은 삭제됐다.
+  public overdriveRemaining: number = 0;
   // Result of the last random skill effect (wave/monochrome). GameEngine
   // reads this right after triggerSkill and carries it in the skill packet
   // so the remote side applies the same tiles. Null for other archetypes
@@ -100,13 +98,19 @@ export class PlayerCharacter {
   }
 
   public setArchetype(newArchetype: ArchetypeId) {
+    // v3.1: 직군별 체력 (기본 130 / 유리 대포 105). 전투 중 전환해도
+    // 최대 체력은 따라가고 현재 체력은 상한에서 자른다 (회복 없음).
+    this.maxHp = ARCHETYPE_CONFIG[newArchetype].hp;
+    this.hp = Math.min(this.hp, this.maxHp);
+    this.displayHp = Math.min(this.displayHp, this.maxHp);
     if (this.archetypeId === newArchetype) return;
     this.archetypeId = newArchetype;
     this.skillCooldownRemaining = 0;
-    this.swapBuffRemaining = 0;
-    this.speedBuffRemaining = 0;
-    this.dashSpeedBuffRemaining = 0;
+    this.swapSpeedArmed = false;
     this.absorbCooldownRemaining = 0;
+    this.overdriveActive = false;
+    this.overdriveRemaining = 0;
+    this.justDodgeTriggered = false;
     this.grabbedTileColor = null;
     this.grabbedPos = null;
     soundManager.playSwitch();
@@ -124,23 +128,45 @@ export class PlayerCharacter {
 
   public performDash(particleSystem: ParticleSystem): boolean {
     if (this.dashCooldownRemaining > 0) return false;
-    // v3.0: speedster dash cooldown is 1.1s (was 1.0s).
-    const maxCD = this.archetypeId === 'speedster' ? SPEEDSTER_DASH_COOLDOWN : 1.6;
+    const maxCD = this.archetypeId === 'speedster' ? SPEEDSTER_DASH_COOLDOWN : COMBAT_CONFIG.dashCooldownSec;
     this.dashCooldownMax = maxCD;
     this.dashCooldownRemaining = maxCD;
-    this.dashDurationRemaining = 0.16;
+    this.dashDurationRemaining = COMBAT_CONFIG.dashInvulnSec;
     this.isInvincible = true;
-    // v3.0: a speedster dash arms the 1.0s dash speed buff (the first
-    // launch within 1.0s is +10% faster). The blink damage buff is
-    // separate (speedBuffRemaining, armed by the blink skill).
-    if (this.archetypeId === 'speedster') {
-      this.dashSpeedBuffRemaining = SPEEDSTER_DASH_BUFF_SEC;
-    }
+    // v3.1: 새 대시가 시작되면 저스트 대시 1회권을 리셋한다.
+    this.justDodgeTriggered = false;
 
     soundManager.playDash();
     particleSystem.addShockwave(this.x, this.y, 75, '#00FFAA');
     particleSystem.addFloatingText(this.x, this.y - 30, 'DASH!', '#00FFAA', 15);
     return true;
+  }
+
+  // v3.1 저스트 대시 (Graze): 대시 중 투사체를 스쳤을 때의 보상 —
+  // 디스카드 +1스택, 스킬 쿨 -1.0초. 대시당 최대 1회만 지급한다
+  // (justDodgeTriggered가 performDash에서 리셋된다). 대시가 아니거나
+  // 이미 발동했으면 false를 반환한다.
+  public tryJustDodge(): boolean {
+    if (this.dashDurationRemaining <= 0 || this.justDodgeTriggered) return false;
+    this.justDodgeTriggered = true;
+    this.discardStacks = Math.min(COMBAT_CONFIG.discardMaxStacks, this.discardStacks + 1);
+    this.skillCooldownRemaining = Math.max(0, this.skillCooldownRemaining - DAMAGE_CONFIG.clashWinCooldownRefundSec);
+    return true;
+  }
+
+  // v3.1 모노크롬 흡수: 청·황 타일 위에서 발사 키를 누르면 디스카드
+  // 스택 소모 없이 발밑 클러스터를 흡수한다. 실드 +3 (상한 18),
+  // 흡수 후딜 0.40초. 후딜 중에는 0을 반환한다. 실제로 얻은 실드를
+  // 반환한다 (상한에 닿으면 0일 수 있다).
+  public absorbShield(): number {
+    if (this.absorbCooldownRemaining > 0) return 0;
+    const gain = Math.max(
+      0,
+      Math.min(ARCHETYPE_CONFIG.monochrome.absorbShieldGain, ARCHETYPE_CONFIG.monochrome.shieldCap - this.shield)
+    );
+    this.shield += gain;
+    this.absorbCooldownRemaining = ARCHETYPE_CONFIG.monochrome.absorbCooldownSec;
+    return gain;
   }
 
   public discardCurrentTile(board: GridBoard, particleSystem: ParticleSystem): boolean {
@@ -190,15 +216,10 @@ export class PlayerCharacter {
     if (this.skillCooldownRemaining > 0) {
       this.skillCooldownRemaining = Math.max(0, this.skillCooldownRemaining - dt);
     }
-    // v2.2 balance: launch buff windows tick down with game time.
-    if (this.swapBuffRemaining > 0) {
-      this.swapBuffRemaining = Math.max(0, this.swapBuffRemaining - dt);
-    }
-    if (this.speedBuffRemaining > 0) {
-      this.speedBuffRemaining = Math.max(0, this.speedBuffRemaining - dt);
-    }
-    if (this.dashSpeedBuffRemaining > 0) {
-      this.dashSpeedBuffRemaining = Math.max(0, this.dashSpeedBuffRemaining - dt);
+    // v3.1: Blood Overdrive는 3.0초 지속 — 시간이 다 되면 꺼진다.
+    if (this.overdriveRemaining > 0) {
+      this.overdriveRemaining = Math.max(0, this.overdriveRemaining - dt);
+      if (this.overdriveRemaining <= 0) this.overdriveActive = false;
     }
     // v2.2 Phase 2: the red residual bar on the diegetic HP bar eases
     // down toward real HP (45 HP/s); heals snap it up at once.
@@ -227,11 +248,11 @@ export class PlayerCharacter {
       this.slowTimer = Math.max(0, this.slowTimer - dt);
     }
     // v2.2 discard magazine recharge: 1 stack per 1.2s.
-    if (this.discardStacks < 3) {
+    if (this.discardStacks < COMBAT_CONFIG.discardMaxStacks) {
       this.discardRecharge += dt;
-      if (this.discardRecharge >= 1.2) {
-        this.discardRecharge -= 1.2;
-        this.discardStacks = Math.min(3, this.discardStacks + 1);
+      if (this.discardRecharge >= COMBAT_CONFIG.discardRechargeSec) {
+        this.discardRecharge -= COMBAT_CONFIG.discardRechargeSec;
+        this.discardStacks = Math.min(COMBAT_CONFIG.discardMaxStacks, this.discardStacks + 1);
       }
     } else {
       this.discardRecharge = 0;
@@ -249,11 +270,10 @@ export class PlayerCharacter {
     const currentTile = board.tiles[this.currentRow]?.[this.currentCol];
 
     // Calculate movement speed
-    // v2.2 base speed: 420 px/s. v3.0: speedster's base speed is 460 px/s.
-    let baseSpeed = this.archetypeId === 'speedster' ? SPEEDSTER_MOVE_SPEED : 420;
-    if (this.archetypeId === 'transporter') {
-      baseSpeed *= 1.15; // +15% passive
-    }
+    // v3.1: base speed 420 px/s, speedster 480 px/s. 트랜스포터 이동
+    // +15% 패시브는 v3.1에서 삭제됐다 (스왑 후 다음 발사 탄속 보너스만
+    // 남는다).
+    let baseSpeed = this.archetypeId === 'speedster' ? SPEEDSTER_MOVE_SPEED : COMBAT_CONFIG.baseMoveSpeed;
 
     // On cooldown tile: -30% slow
     if (currentTile && currentTile.color === null) {
@@ -381,6 +401,11 @@ export class PlayerCharacter {
     if (this.absorbCooldownRemaining > 0) {
       this.absorbCooldownRemaining = Math.max(0, this.absorbCooldownRemaining - dt);
     }
+    // v3.1: 원격 복사본의 오버드라이브 지속 시간도 함께 틱한다.
+    if (this.overdriveRemaining > 0) {
+      this.overdriveRemaining = Math.max(0, this.overdriveRemaining - dt);
+      if (this.overdriveRemaining <= 0) this.overdriveActive = false;
+    }
     if (this.invincibleTimer > 0) {
       this.invincibleTimer = Math.max(0, this.invincibleTimer - dt);
     }
@@ -391,19 +416,12 @@ export class PlayerCharacter {
     if (this.slowTimer > 0) {
       this.slowTimer = Math.max(0, this.slowTimer - dt);
     }
-    // v2.2 balance: the remote copy's launch buff windows tick the same way.
-    if (this.swapBuffRemaining > 0) {
-      this.swapBuffRemaining = Math.max(0, this.swapBuffRemaining - dt);
-    }
-    if (this.speedBuffRemaining > 0) {
-      this.speedBuffRemaining = Math.max(0, this.speedBuffRemaining - dt);
-    }
     // v2.2 discard magazine recharge (remote peer copy ticks the same way).
-    if (this.discardStacks < 3) {
+    if (this.discardStacks < COMBAT_CONFIG.discardMaxStacks) {
       this.discardRecharge += dt;
-      if (this.discardRecharge >= 1.2) {
-        this.discardRecharge -= 1.2;
-        this.discardStacks = Math.min(3, this.discardStacks + 1);
+      if (this.discardRecharge >= COMBAT_CONFIG.discardRechargeSec) {
+        this.discardRecharge -= COMBAT_CONFIG.discardRechargeSec;
+        this.discardStacks = Math.min(COMBAT_CONFIG.discardMaxStacks, this.discardStacks + 1);
       }
     } else {
       this.discardRecharge = 0;
@@ -438,21 +456,20 @@ export class PlayerCharacter {
 
     switch (this.archetypeId) {
       case 'lancer': {
-        // v3.0: convert up to 3 active tiles in the current column to red
-        // (was 2).
-        board.convertColumnToRed(this.currentCol, 3);
+        // v3.1: convert up to 3 active tiles in the current column to red.
+        board.convertColumnToRed(this.currentCol, ARCHETYPE_CONFIG.lancer.skillConvertMaxTiles);
         particleSystem.addFloatingText(this.x, this.y - 30, 'CRIMSON LANCE!', '#FF3366', 16);
         particleSystem.addShockwave(this.x, this.y, 80, '#FF3366');
         this.skillCooldownRemaining = config.skillCooldown;
         return true;
       }
       case 'wave': {
-        // v3.0: refill up to 3 empty tiles in the current row with blue,
-        // immediately (was: refill every cooldown tile in the row).
+        // v3.1: refill up to 5 empty tiles in the current row with blue,
+        // immediately.
         if (effect?.kind === 'wave') {
           board.refillRowWith(this.currentRow, effect.tiles);
         } else {
-          this.lastSkillEffect = { kind: 'wave', tiles: board.refillRowBlue(this.currentRow, 3) };
+          this.lastSkillEffect = { kind: 'wave', tiles: board.refillRowBlue(this.currentRow, ARCHETYPE_CONFIG.wave.skillRefillMaxTiles) };
         }
         particleSystem.addFloatingText(this.x, this.y - 30, 'TIDE SURGE!', '#33CCFF', 16);
         particleSystem.addShockwave(this.x, this.y, 100, '#33CCFF');
@@ -476,10 +493,10 @@ export class PlayerCharacter {
         return true;
       }
       case 'painter': {
-        // v3.0: paint up to 3 active tiles adjacent to the feet (up/down/
-        // left/right) with the foot tile's color (was: paint the cross to
-        // the dominant color).
-        board.paintAdjacentFromFoot(this.currentCol, this.currentRow, 3);
+        // v3.1: paint the cross 5 tiles (center + up/down/left/right) with
+        // the foot tile's color — the 4 adjacent active tiles. The foot
+        // tile itself is the source, not a target.
+        board.paintAdjacentFromFoot(this.currentCol, this.currentRow, 4);
         particleSystem.addFloatingText(this.x, this.y - 30, 'CHROMA INFUSION!', '#FF8800', 16);
         particleSystem.addShockwave(this.x, this.y, 90, '#FF8800');
         this.skillCooldownRemaining = config.skillCooldown;
@@ -524,9 +541,9 @@ export class PlayerCharacter {
           );
           particleSystem.addFloatingText(this.x, this.y - 30, 'QUANTUM SWAP!', '#B57EDC', 16);
           particleSystem.addShockwave(this.x, this.y, 80, '#B57EDC');
-          // v2.2 balance: swap-link bonus — the first launch within 1.5s
-          // deals +15% damage (purple ring around the character).
-          this.swapBuffRemaining = TRANSPORTER_SWAP_BUFF_SEC;
+          // v3.1: 스왑 보너스는 시간제한 없이 다음 발사 1회 탄속 +15%
+          // (swapSpeedArmed 플래그 — 발사 시 소비, 보라색 링 표시).
+          this.swapSpeedArmed = true;
           this.grabbedPos = null;
           this.grabbedTileColor = null;
           this.skillCooldownRemaining = config.skillCooldown;
@@ -542,7 +559,7 @@ export class PlayerCharacter {
         // initially). The old code always blinked straight up (P1) / down
         // (P2), ignoring the direction keys.
         const blinkDir = blinkDirParam ?? this.moveDir;
-        const blinkDist = 110;
+        const blinkDist = ARCHETYPE_CONFIG.speedster.blinkDistancePx;
         const rowStep = cellH + gap;
         const colStep = cellW + gap;
         const range = board.colRange();
@@ -564,28 +581,36 @@ export class PlayerCharacter {
           tile.cooldownMax = 0;
           tile.color = 'yellow';
         }
+        // v3.1: 착지 칸 + 인접 활성 타일 1칸(총 2칸)을 황색으로 바꾼다.
+        // 비붕괴·비잠금 활성 타일만 대상이다.
+        const blinkDirs = [[0, -1], [0, 1], [-1, 0], [1, 0]] as const;
+        for (const [dc, dr] of blinkDirs) {
+          const nc = this.currentCol + dc;
+          const nr = this.currentRow + dr;
+          if (nc < 0 || nc >= GRID_COLS || nr < 0 || nr >= GRID_ROWS) continue;
+          if (!board.isTileActive(nc, nr)) continue;
+          const adj = board.tiles[nr]?.[nc];
+          if (adj && adj.color) {
+            adj.color = 'yellow';
+            break;
+          }
+        }
         particleSystem.addFloatingText(this.x, this.y - 30, 'BLINK CHARGE!', '#FFCC00', 16);
         particleSystem.addShockwave(this.x, this.y, 110, '#FFCC00');
-        // v3.0: blink arms the 1.5s damage buff — the first 3+ cluster
-        // launch within 1.5s deals +20% damage (was +15% speed and
-        // +15% damage on any launch).
-        this.speedBuffRemaining = SPEEDSTER_FIRE_BUFF_SEC;
+        // v3.1: 블링크/대시 조건부 버프는 전부 삭제됐다.
         this.skillCooldownRemaining = config.skillCooldown;
         return true;
       }
       case 'monochrome': {
-        // Overdrive: 3 tiles to red + 1.35x damage boost
+        // Overdrive: 3 tiles to red + x1.25 red damage for 3.0s.
+        // v3.1: 자해 페널티 삭제.
         if (effect?.kind === 'monochrome') {
           board.convertTilesToRed(effect.tiles);
         } else {
-          this.lastSkillEffect = { kind: 'monochrome', tiles: board.convertRandomToRed(3) };
+          this.lastSkillEffect = { kind: 'monochrome', tiles: board.convertRandomToRed(ARCHETYPE_CONFIG.monochrome.overdriveConvertTiles) };
         }
         this.overdriveActive = true;
-        // v3.0: casting Blood Overdrive costs 6 HP — unless the caster
-        // is at 10 HP or less, in which case no HP is spent.
-        if (this.hp > 10) {
-          this.hp = Math.max(0, this.hp - MONOCHROME_SELF_DAMAGE);
-        }
+        this.overdriveRemaining = ARCHETYPE_CONFIG.monochrome.overdriveDurationSec;
         particleSystem.addFloatingText(this.x, this.y - 30, 'BLOOD OVERDRIVE!', '#FF0033', 18);
         particleSystem.addShockwave(this.x, this.y, 120, '#FF0033');
         this.skillCooldownRemaining = config.skillCooldown;
@@ -626,18 +651,17 @@ export class PlayerCharacter {
     this.vx = 0;
     this.vy = 0;
     this.hp = DEFAULT_PLAYER_HP;
+    this.maxHp = DEFAULT_PLAYER_HP;
     this.displayHp = DEFAULT_PLAYER_HP;
     this.shield = 0;
     this.skillCooldownRemaining = 0;
-    this.swapBuffRemaining = 0;
-    this.speedBuffRemaining = 0;
-    this.dashSpeedBuffRemaining = 0;
+    this.swapSpeedArmed = false;
     this.absorbCooldownRemaining = 0;
     this.dashCooldownRemaining = 0;
     this.dashDurationRemaining = 0;
     this.isInvincible = false;
     this.invincibleTimer = 0;
-    this.discardStacks = 3;
+    this.discardStacks = COMBAT_CONFIG.discardMaxStacks;
     this.discardRecharge = 0;
     this.externalSpeedMult = 1.0;
     this.slowTimer = 0;
@@ -648,5 +672,7 @@ export class PlayerCharacter {
     this.grabbedPos = null;
     this.grabbedTileColor = null;
     this.overdriveActive = false;
+    this.overdriveRemaining = 0;
+    this.justDodgeTriggered = false;
   }
 }

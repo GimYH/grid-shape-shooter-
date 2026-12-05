@@ -1,8 +1,8 @@
 // QA SIM (2026-12-05): AI vs AI 밸런스 시뮬레이션 — 순수 로직 모듈.
-// 7개 아키타입 전 조합(거울전 포함 28개 매치업 × 5판 = 140판)을 자동으로
-// 돌리고 승률 지표를 모은다. 이 파일은 게임 엔진에 의존하지 않는다
-// (GameEngine.ts는 tsx 테스트에서 직접 import할 수 없어서, 스케줄·집계·
-// 저장 로직을 여기로 분리했다).
+// v3.1: 7개 아키타입 전 조합(거울전 포함 28개 매치업 × 6판 = 168판)을
+// 자동으로 돌리고 승률 지표를 모은다. 직군별 체력 130/105, 코어 320.
+// 이 파일은 게임 엔진에 의존하지 않는다 (GameEngine.ts는 tsx 테스트에서
+// 직접 import할 수 없어서, 스케줄·집계·저장 로직을 여기로 분리했다).
 
 import type { ArchetypeId } from '../types/game';
 
@@ -19,9 +19,9 @@ export const QA_ARCHETYPES: ArchetypeId[] = [
 // localStorage 키: 판별 결과가 쌓인다. 새로고침 후에도 이어볼 수 있다.
 export const QA_STORAGE_KEY = 'gss_qa_results_v1';
 // 조합당 판수, 무승부 판정 게임 시간(초), 전체 판수.
-export const QA_GAMES_PER_MATCHUP = 5;
+export const QA_GAMES_PER_MATCHUP = 6;
 export const QA_DRAW_SEC = 180;
-export const QA_TOTAL_GAMES = 140;
+export const QA_TOTAL_GAMES = 168;
 // 배속 선택지. rAF 1프레임당 update()를 이 횟수만큼 스텝한다.
 export const QA_SPEEDS = [1, 2, 4] as const;
 export type QaSpeed = (typeof QA_SPEEDS)[number];
@@ -49,6 +49,12 @@ export interface QaMatchResult {
   p2Damage: number; // P2가 가한 데미지(투사체만, 수축 존 피해 제외)
   p1MaxCombo: number;
   p2MaxCombo: number;
+  // v3.1 확장 지표 (선택 필드 — 구 저장 결과와 호환).
+  maxSingleHitPlayer?: number; // 캐릭터 대상 단발 최대 피해
+  maxSingleHitCore?: number; // 코어 대상 단발 최대 피해
+  shieldGained?: number; // 양쪽 흡수 실드 합계
+  launches?: number; // 양쪽 발사 합계
+  coreCollapsed?: boolean; // 어느 한쪽 코어라도 붕괴됐는지
   endedAt: string; // ISO
 }
 
@@ -61,8 +67,8 @@ export interface QaRunState {
 
 // --- 스케줄 ---------------------------------------------------------------
 
-// 28개 매치업: 거울전 7개 + 쌍 21개. 조합당 5판, 사이드 교대
-// (1·3·5판은 A가 P1, 2·4판은 B가 P1)로 잔여 사이드 비대칭을 상쇄한다.
+// 28개 매치업: 거울전 7개 + 쌍 21개. 조합당 6판, 사이드 교대
+// (1·3·5판은 A가 P1, 2·4·6판은 B가 P1)로 잔여 사이드 비대칭을 상쇄한다.
 export function buildQaSchedule(gamesPerMatchup: number = QA_GAMES_PER_MATCHUP): QaScheduledGame[] {
   const schedule: QaScheduledGame[] = [];
   let matchupIndex = 0;
@@ -71,7 +77,7 @@ export function buildQaSchedule(gamesPerMatchup: number = QA_GAMES_PER_MATCHUP):
       const a = QA_ARCHETYPES[i];
       const b = QA_ARCHETYPES[j];
       for (let g = 0; g < gamesPerMatchup; g++) {
-        // 짝수 판(0, 2, 4)은 A가 P1, 홀수 판(1, 3)은 B가 P1.
+        // 짝수 판(0, 2, 4)은 A가 P1, 홀수 판(1, 3, 5)은 B가 P1.
         const p1 = g % 2 === 0 ? a : b;
         const p2 = g % 2 === 0 ? b : a;
         schedule.push({ matchupIndex, gameIndex: g, p1, p2 });
@@ -199,6 +205,42 @@ export function qaMatchupStats(results: QaMatchResult[], matchupIndex: number): 
     koShare: ko / rows.length,
     coreShare: core / rows.length,
     drawShare: draw / rows.length,
+  };
+}
+
+// v3.1 확장 지표: 전 판 집계. 구 저장 결과(확장 필드 없음)는 0으로 취급한다.
+export interface QaExtendedStats {
+  games: number;
+  maxSingleHitPlayer: number; // 캐릭터 대상 단발 최대 피해 (전 판)
+  maxSingleHitCore: number; // 코어 대상 단발 최대 피해 (전 판)
+  coreCollapseRate: number | null; // 코어 붕괴 판 비율
+  avgShieldGained: number | null; // 판당 평균 흡수 실드
+  avgLaunchesPerMatch: number | null; // 판당 평균 발사 수
+}
+
+export function qaExtendedStats(results: QaMatchResult[]): QaExtendedStats {
+  if (results.length === 0) {
+    return {
+      games: 0,
+      maxSingleHitPlayer: 0,
+      maxSingleHitCore: 0,
+      coreCollapseRate: null,
+      avgShieldGained: null,
+      avgLaunchesPerMatch: null,
+    };
+  }
+  const maxSingleHitPlayer = Math.max(0, ...results.map((r) => r.maxSingleHitPlayer ?? 0));
+  const maxSingleHitCore = Math.max(0, ...results.map((r) => r.maxSingleHitCore ?? 0));
+  const coreCollapseRate = results.filter((r) => r.coreCollapsed).length / results.length;
+  const avgShieldGained = results.reduce((s, r) => s + (r.shieldGained ?? 0), 0) / results.length;
+  const avgLaunchesPerMatch = results.reduce((s, r) => s + (r.launches ?? 0), 0) / results.length;
+  return {
+    games: results.length,
+    maxSingleHitPlayer,
+    maxSingleHitCore,
+    coreCollapseRate,
+    avgShieldGained,
+    avgLaunchesPerMatch,
   };
 }
 

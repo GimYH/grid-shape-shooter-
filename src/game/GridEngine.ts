@@ -39,6 +39,14 @@ export class GridBoard {
   public collapsed: boolean = false;
   // v2.2 shrink zone: tiles covered by the closing wall lock individually.
   private shrinkLocked: boolean[][] = [];
+  // v3.1 side-lane lock: seconds remaining per tile. A side-locked tile
+  // counts as locked (isTileLocked) — it leaves every cluster and no
+  // convert/refill skill may target it — until the timer runs out.
+  private sideLockRemaining: number[][] = [];
+  // v3.1 monochrome red refill weight (ARCHETYPE_CONFIG.monochrome.
+  // redRefillWeight, 1.30). The engine sets it per board from the
+  // owning side's archetype; other boards keep 1.0.
+  public redRefillWeight: number = 1;
   // Deadlock-Free Engine (2026-11-22): replaces the v3.0 Pity Guard
   // (pityArmed / pityColorFor, removed) and the hotfix Anti-Clumping
   // re-roll. Refill colors now come from rollRefillColor's three-step
@@ -70,6 +78,9 @@ export class GridBoard {
     this.collapsed = false;
     this.shrinkLocked = Array.from({ length: GRID_ROWS }, () =>
       Array(GRID_COLS).fill(false)
+    );
+    this.sideLockRemaining = Array.from({ length: GRID_ROWS }, () =>
+      Array(GRID_COLS).fill(0)
     );
     this.tiles = [];
     for (let r = 0; r < GRID_ROWS; r++) {
@@ -110,7 +121,39 @@ export class GridBoard {
     if (col < 0 || col >= GRID_COLS || row < 0 || row >= GRID_ROWS) return true;
     const range = this.colRange();
     if (col < range.min || col > range.max) return true;
-    return this.shrinkLocked[row]?.[col] === true;
+    return this.shrinkLocked[row]?.[col] === true || (this.sideLockRemaining[row]?.[col] ?? 0) > 0;
+  }
+
+  // v3.1 side-lane lock: lock one tile for `seconds` (refreshes an
+  // existing lock). Locked tiles stay colored but leave every cluster.
+  public lockSideTile(col: number, row: number, seconds: number) {
+    if (col < 0 || col >= GRID_COLS || row < 0 || row >= GRID_ROWS) return;
+    this.sideLockRemaining[row][col] = Math.max(this.sideLockRemaining[row][col] ?? 0, seconds);
+  }
+
+  // v3.1: remaining side-lock time on a tile (0 when not side-locked).
+  public sideLockRemainingAt(col: number, row: number): number {
+    if (col < 0 || col >= GRID_COLS || row < 0 || row >= GRID_ROWS) return 0;
+    return this.sideLockRemaining[row]?.[col] ?? 0;
+  }
+
+  // v3.1 side-lane lock: among the active clusters that have a tile in
+  // `col`, lock one tile of the largest (ties: first in row-major order)
+  // for `seconds`. The locked tile is the cluster's tile in that column
+  // (topmost when the cluster holds several). Returns false when the
+  // column has no active cluster tile to lock.
+  public lockLargestClusterTileInColumn(col: number, seconds: number): boolean {
+    if (col < 0 || col >= GRID_COLS) return false;
+    let best: Cluster | null = null;
+    for (const c of this.clusters) {
+      if (!c.tiles.some((t) => t.col === col)) continue;
+      if (!best || c.tiles.length > best.tiles.length) best = c;
+    }
+    if (!best) return false;
+    const inCol = best.tiles.filter((t) => t.col === col).sort((a, b) => a.row - b.row);
+    if (inCol.length === 0) return false;
+    this.lockSideTile(col, inCol[0].row, seconds);
+    return true;
   }
 
   // 1.5 공통 헬퍼 — 활성 타일 = 붕괴 열 밖 + 수축 잠금 아님. isTileLocked가
@@ -186,8 +229,9 @@ export class GridBoard {
   }
 
   // Step 1: weighted color roll. Colors under 20% of the colored active
-  // tiles get weight 2.0 (base 1.0 each). With no colored active tiles
-  // the weights are uniform.
+  // tiles get weight 2.0 (base 1.0 each). v3.1: a monochrome board rolls
+  // red at redRefillWeight (1.30). With no colored active tiles the
+  // weights are uniform.
   private weightedColorRoll(roll: () => number): TileColor {
     const counts: Record<TileColor, number> = { red: 0, blue: 0, yellow: 0 };
     let total = 0;
@@ -200,9 +244,10 @@ export class GridBoard {
         total++;
       }
     }
-    const weights = TILE_COLORS.map((colr) =>
-      total > 0 && counts[colr] / total < 0.2 ? 2.0 : 1.0
-    );
+    const weights = TILE_COLORS.map((colr) => {
+      const base = colr === 'red' ? this.redRefillWeight : 1.0;
+      return total > 0 && counts[colr] / total < 0.2 ? base * 2.0 : base;
+    });
     const sum = weights[0] + weights[1] + weights[2];
     let x = roll() * sum;
     for (let i = 0; i < TILE_COLORS.length; i++) {
@@ -404,6 +449,11 @@ export class GridBoard {
         const tile = this.tiles[r][c];
         tile.pulsePhase += dt * 3;
 
+        // v3.1 side-lane locks tick down even while the tile is locked
+        // (locked tiles skip the cooldown/refill block below).
+        if ((this.sideLockRemaining[r]?.[c] ?? 0) > 0) {
+          this.sideLockRemaining[r][c] = Math.max(0, this.sideLockRemaining[r][c] - dt);
+        }
         // Locked tiles freeze: their cooldown neither ticks nor refills.
         if (this.isTileLocked(c, r)) continue;
         if (tile.cooldownRemaining > 0) {
@@ -503,6 +553,10 @@ export class GridBoard {
   // bottom row for the player board) and put it on a 1.5s refill
   // cooldown. Returns false when the column has no active tile to destroy
   // (the passing cell then simply flies on).
+  // v3.1: the live side-lane rule no longer destroys — a pure side-lane
+  // 3+ projectile locks the column's largest cluster tile for 2.5s
+  // (GridBoard.lockLargestClusterTileInColumn). This method stays for
+  // arcade/defense callers that still need a back-tile destroy.
   public destroyBackTile(col: number, backSide: 'top' | 'bottom'): boolean {
     if (col < 0 || col >= GRID_COLS) return false;
     const rows = backSide === 'top' ? [0, 1, 2, 3, 4] : [4, 3, 2, 1, 0];

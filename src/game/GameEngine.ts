@@ -7,7 +7,8 @@ import { FrameDefense } from './frameDefense';
 import { CanvasRenderer } from './Renderer';
 import { soundManager } from '../audio/soundManager';
 import { ArchetypeId, Cluster, CoreState, DefeatCause, GameMode, GameStats, ShapeProjectile, ShrinkPhase, ShrinkRect, SkillEffect } from '../types/game';
-import { ARCHETYPES, DEFAULT_CORE_HP, MONOCHROME_ABSORB_COOLDOWN_SEC, MONOCHROME_ABSORB_GAIN, MONOCHROME_ABSORB_REFILL_SEC, MONOCHROME_EMERGENCY_ABSORB_REFILL_SEC, MONOCHROME_SHIELD_MAX, SNIPER_CORE_DMG_MULT, SPEEDSTER_DASH_SPEED_MULT, SPEEDSTER_FIRE_DMG_MULT, TRANSPORTER_SWAP_BUFF_SEC, TRANSPORTER_SWAP_DMG_MULT } from './archetypes';
+import { ARCHETYPES, DEFAULT_CORE_HP, MONOCHROME_ABSORB_GAIN, MONOCHROME_ABSORB_REFILL_SEC, MONOCHROME_SHIELD_MAX, SNIPER_CORE_DMG_MULT, TRANSPORTER_SWAP_SPEED_MULT } from './archetypes';
+import { ARCHETYPE_CONFIG, COMBAT_CONFIG, DAMAGE_CONFIG, applyCoreSoftCap, applyPlayerSoftCap, laneResolution } from '../config/balance';
 import { STAGES } from './stages';
 import {
   startCampaignRun,
@@ -95,9 +96,9 @@ export const COUNTDOWN_MS = 1500;
 export const COUNTDOWN_STEP_MS = 450;
 export const SLOWMO_DURATION_S = 0.8;
 export const SLOWMO_TIMESCALE = 0.25;
-// v3.0 sniper beam telegraph: 0.35s of game time between skill cast and
+// v3.1 sniper beam telegraph: 0.20s of game time between skill cast and
 // the beam firing (red aim line shown meanwhile).
-export const BEAM_TELEGRAPH_SEC = 0.35;
+export const BEAM_TELEGRAPH_SEC = ARCHETYPE_CONFIG.sniper.beamTelegraphSec;
 // v2.2 Phase 2: input buffer (100ms) and launch grace (60ms — a launch
 // pressed just after stepping off a 3+ cluster still fires it).
 export const INPUT_BUFFER_MS = 100;
@@ -116,16 +117,12 @@ export function countdownLabel(elapsedMs: number): '3' | '2' | '1' | 'FIGHT!' {
   return 'FIGHT!';
 }
 
-// v2.2 anti-instant-kill: no single direct character hit deals more than
-// 30 damage. (Core hits are not capped by this one.)
-// v3.0: 35 -> 30.
-export const MAX_SINGLE_HIT_DMG = 30;
-
-// Hotfix (2026-11-21): no single rear-core hit deals more than 60
-// damage (per cell impact, meteor AOE included) — a 16-cell meteor must
-// not two-shot a 300 HP core.
-// v3.0: 60 -> 55 (core default HP is 300 now).
-export const MAX_CORE_HIT_DMG = 55;
+// v3.1 soft caps (balance.ts): no single direct character hit exceeds
+// 42 (threshold 26), no single rear-core hit exceeds 70 (threshold 50;
+// 90s+ shrink doubling: 100/140). The old hard caps (character 30 /
+// core 55) are deleted — hit sites call applyPlayerSoftCap /
+// applyCoreSoftCap instead. A meteor's direct hit and its AOE are summed
+// first and capped once (integrated cap, P1/P2 identical).
 
 // Deadlock-Free Engine (2026-11-22): a board with no launchable cluster
 // and no tile left to refill is fully stalled — after this many seconds
@@ -161,21 +158,38 @@ export function clampShrinkAnchor(
   };
 }
 
-// v2.2: a sniper projectile of 1-2 cells deals 40% damage to the rear core
-// (character direct hits stay at 100%). v3.0: 50% -> 40%.
+// v3.1: a sniper projectile of 1-2 cells deals 50% damage to the rear core
+// (character direct hits stay at 100%).
 export function sniperCoreDamageMult(archetypeId: string | undefined, cellCount: number): number {
   return archetypeId === 'sniper' && cellCount <= 2 ? SNIPER_CORE_DMG_MULT : 1;
 }
 
-// v2.2 balance: a sniper 1-2 cell snipe neither raises the combo count nor
-// refreshes the 4s combo timer. 3+ clusters and the piercing beam (isBeam)
-// still count. Damage itself is unaffected — only the combo bookkeeping.
+// v3.1 combo bookkeeping: a sniper 1-2 cell quick shot does NOT raise the
+// combo count — but it DOES maintain (refresh) the combo timer (see
+// comboTimerOnly). 3+ clusters raise the count; the piercing beam raises
+// it by beamComboBonus (2). Damage itself is unaffected — only the combo
+// bookkeeping.
 export function countsForCombo(
   archetypeId: string | undefined,
   cellCount: number,
   isBeam?: boolean
 ): boolean {
   return !(archetypeId === 'sniper' && cellCount <= 2 && !isBeam);
+}
+
+// v3.1: a sniper 1-2 cell quick shot only refreshes the combo timer (no
+// count increase). Everything countsForCombo covers returns false here.
+export function comboTimerOnly(
+  archetypeId: string | undefined,
+  cellCount: number,
+  isBeam?: boolean
+): boolean {
+  return archetypeId === 'sniper' && cellCount <= 2 && !isBeam;
+}
+
+// v3.1: combo gain per hit — the piercing beam awards +2, everything else +1.
+export function comboGainForHit(isBeam?: boolean): number {
+  return isBeam ? ARCHETYPE_CONFIG.sniper.beamComboBonus : 1;
 }
 
 export class GameEngine {
@@ -236,6 +250,11 @@ export class GameEngine {
   private qaEnemyComboMax: number = 0;
   // QA 전용: 플레이어가 수축 존에서 입은 피해(적 가한 데미지에서 제외).
   private qaShrinkDamageTaken: number = 0;
+  // v3.1 QA 확장 지표 (한 판 집계 — finishQaMatch에서 결과에 싣는다).
+  private qaMaxSingleHitPlayer: number = 0; // 캐릭터 대상 단발 최대 피해
+  private qaMaxSingleHitCore: number = 0; // 코어 대상 단발 최대 피해
+  private qaShieldGained: number = 0; // 양쪽 흡수 실드 합계
+  private qaLaunchesP2: number = 0; // 적측 발사 수 (P1은 stats.shapesLaunched)
   public gameTime: number = 0;
   // Wall-clock battle start (performance.now ms). BATTLE TIME on the
   // result screen uses this, not gameTime: gameTime only advances inside
@@ -355,16 +374,21 @@ export class GameEngine {
   public combo2Timer: number = 0;
   public combo2Max: number = 0;
 
-  // v3.0: +6% damage per combo, max 10 combos (x1.60). (Was +20%/combo
-  // from the 2nd combo, cap x3.0.)
+  // v3.1: +6% damage per combo, max 10 combos (x1.60).
   public get comboMultiplier(): number {
     if (this.comboCount <= 0) return 1.0;
-    return Math.min(1.6, 1.0 + this.comboCount * 0.06);
+    return Math.min(
+      1.0 + DAMAGE_CONFIG.comboMaxStacks * DAMAGE_CONFIG.comboStepBonus,
+      1.0 + this.comboCount * DAMAGE_CONFIG.comboStepBonus
+    );
   }
 
   public get combo2Multiplier(): number {
     if (this.combo2Count <= 0) return 1.0;
-    return Math.min(1.6, 1.0 + this.combo2Count * 0.06);
+    return Math.min(
+      1.0 + DAMAGE_CONFIG.comboMaxStacks * DAMAGE_CONFIG.comboStepBonus,
+      1.0 + this.combo2Count * DAMAGE_CONFIG.comboStepBonus
+    );
   }
 
   // v2.2 rear cores: one per side. Player core is always 300 HP (v3.0);
@@ -490,7 +514,8 @@ export class GameEngine {
     this.resetCores();
 
     // v2.2 counter-overcharge: a clash winner's launcher gets -1.0s skill
-    // cooldown and the win is counted for the result screen.
+    // cooldown and the win is counted for the result screen. v3.1: the
+    // refund applies only to 3+ launches (the call sites gate on it).
     // v2.2 Phase 2: a 6+ cell clash win also fires a 30ms micro-hitstop
     // + a small shake (big-block collision feedback). v3.0: 35ms -> 30ms.
     // v3.0 Phase 2 Zone 1: the winner also gets a 'COUNTER! -1s'
@@ -498,17 +523,17 @@ export class GameEngine {
     this.projectileMgr.onClashWin = (winnerOwner, winnerCells = 0, clashPos) => {
       this.stats.clashesWon++;
       if (winnerOwner === 'player') {
-        this.player.skillCooldownRemaining = Math.max(0, this.player.skillCooldownRemaining - 1.0);
+        this.player.skillCooldownRemaining = Math.max(0, this.player.skillCooldownRemaining - DAMAGE_CONFIG.clashWinCooldownRefundSec);
         // QA 대칭 (2026-12-05): P1 두뇌의 쿨다운도 줄인다. QA에서는
         // 두뇌 쿨다운과 캐릭터 쿨다운의 이중 게이트라 캐릭터 것만
         // 줄여서는 체감이 없다.
-        if (this.mode === 'qa') this.playerAI?.reduceSkillCooldowns(1.0);
+        if (this.mode === 'qa') this.playerAI?.reduceSkillCooldowns(DAMAGE_CONFIG.clashWinCooldownRefundSec);
       } else if (this.player2) {
-        this.player2.skillCooldownRemaining = Math.max(0, this.player2.skillCooldownRemaining - 1.0);
+        this.player2.skillCooldownRemaining = Math.max(0, this.player2.skillCooldownRemaining - DAMAGE_CONFIG.clashWinCooldownRefundSec);
       } else if (this.mode === 'qa') {
         // QA 대칭 (2026-12-05): 적 AI의 쿨다운도 -1초. 싱글·보스
         // 모드의 적 AI에는 적용하지 않는다.
-        this.enemy.reduceSkillCooldowns(1.0);
+        this.enemy.reduceSkillCooldowns(DAMAGE_CONFIG.clashWinCooldownRefundSec);
       }
       if (clashPos) {
         this.particleSystem.addFloatingText(
@@ -1372,9 +1397,9 @@ export class GameEngine {
   }
 
   // --- QA SIM (2026-12-05): AI vs AI 밸런스 시뮬레이션 -------------------
-  // 한 판 시작: 양쪽 HP 120, 코어 300, AI 레벨 3, 스테이지 보정 없음.
-  // 카운트다운·슬로모 없이 바로 시작하고, 결과는 finishQaMatch에서
-  // onQaMatchEnd 콜백으로 패널에 넘긴다.
+  // 한 판 시작: 양쪽 직군별 체력(130 / 유리 대포 105), 코어 320,
+  // AI 레벨 3, 스테이지 보정 없음. 카운트다운·슬로모 없이 바로 시작하고,
+  // 결과는 finishQaMatch에서 onQaMatchEnd 콜백으로 패널에 넘긴다.
   public startQaMatch(p1Arch: ArchetypeId, p2Arch: ArchetypeId, matchupIndex: number = 0, gameIndex: number = 0) {
     this.isOnline = false;
     this.onlineRole = 'p1';
@@ -1409,6 +1434,10 @@ export class GameEngine {
     this.qaEnemyComboTimer = 0;
     this.qaEnemyComboMax = 0;
     this.qaShrinkDamageTaken = 0;
+    this.qaMaxSingleHitPlayer = 0;
+    this.qaMaxSingleHitCore = 0;
+    this.qaShieldGained = 0;
+    this.qaLaunchesP2 = 0;
 
     this.comboCount = 0;
     this.comboTimer = 0;
@@ -1417,8 +1446,10 @@ export class GameEngine {
     this.combo2Timer = 0;
     this.combo2Max = 0;
 
-    // 코어 300/300 고정 (resetCores는 스테이지 1 기준 240을 넣으므로
+    // v3.1: 코어 320/320 고정 (resetCores는 스테이지 1 기준 260을 넣으므로
     // 바로 덮어쓴다 — 수축·붕괴 판정은 maxHp 기준으로 동일하게 돈다).
+    // 캐릭터 체력은 직군별(130 / 유리 대포 105) — setArchetype /
+    // resetForQa가 ARCHETYPE_CONFIG에서 가져온다.
     this.resetCores();
     this.playerCore = { hp: DEFAULT_CORE_HP, maxHp: DEFAULT_CORE_HP, collapsed: false, crack: 0 };
     this.enemyCore = { hp: DEFAULT_CORE_HP, maxHp: DEFAULT_CORE_HP, collapsed: false, crack: 0 };
@@ -1494,6 +1525,12 @@ export class GameEngine {
       p2Damage: Math.max(0, this.stats.damageTaken - this.qaShrinkDamageTaken),
       p1MaxCombo: this.comboMax,
       p2MaxCombo: this.qaEnemyComboMax,
+      // v3.1 확장 지표 (Pass Gate 확인용).
+      maxSingleHitPlayer: this.qaMaxSingleHitPlayer,
+      maxSingleHitCore: this.qaMaxSingleHitCore,
+      shieldGained: this.qaShieldGained,
+      launches: this.stats.shapesLaunched + this.qaLaunchesP2,
+      coreCollapsed: this.playerCore.collapsed || this.enemyCore.collapsed,
       endedAt: new Date().toISOString(),
     };
     this.onQaMatchEnd?.(result);
@@ -1508,6 +1545,9 @@ export class GameEngine {
     brain.hp = this.player.hp;
     brain.shield = this.player.shield;
     brain.discardStacks = this.player.discardStacks;
+    // v3.1: 스나이퍼 퀵샷 가중치가 콤보 만료 1.0초 전을 읽는다.
+    brain.comboTimer = this.comboTimer;
+    brain.comboCount = this.comboCount;
     brain.moveToCenter = this.shrinkPhase === 'warning';
     brain.coreCrisis = this.playerCore.collapsed;
     brain.update(
@@ -1562,7 +1602,8 @@ export class GameEngine {
       this.particleSystem.addFloatingText(this.player.x, this.player.y - 30, 'QUANTUM SWAP!', '#B57EDC', 16);
       this.particleSystem.addShockwave(this.player.x, this.player.y, 80, '#B57EDC');
       soundManager.playSkill('transporter');
-      this.player.swapBuffRemaining = TRANSPORTER_SWAP_BUFF_SEC;
+      // v3.1: 스왑 보너스는 시간제한 없이 다음 발사 1회 탄속 +15%.
+      this.player.swapSpeedArmed = true;
       this.player.skillCooldownRemaining = ARCHETYPES.transporter.skillCooldown;
       this.triggerStateUpdate();
       return true;
@@ -1579,12 +1620,18 @@ export class GameEngine {
   private qaTrackEnemyCombo(p: ShapeProjectile) {
     if (countsForCombo(p.archetypeId, p.cells.length, p.isBeam) && !p.comboAwarded) {
       p.comboAwarded = true;
-      this.qaEnemyComboCount++;
-      this.qaEnemyComboTimer = 4.0;
+      const gain = comboGainForHit(p.isBeam);
+      this.qaEnemyComboCount += gain;
+      this.qaEnemyComboTimer = DAMAGE_CONFIG.comboWindowSec;
       this.qaEnemyComboMax = Math.max(this.qaEnemyComboMax, this.qaEnemyComboCount);
-      this.combo2Count++;
-      this.combo2Timer = 4.0;
+      this.combo2Count += gain;
+      this.combo2Timer = DAMAGE_CONFIG.comboWindowSec;
       this.combo2Max = Math.max(this.combo2Max, this.combo2Count);
+    } else if (comboTimerOnly(p.archetypeId, p.cells.length, p.isBeam) && !p.comboAwarded) {
+      // v3.1: 스나이퍼 퀵샷은 카운트를 올리지 않고 타이머만 유지한다.
+      p.comboAwarded = true;
+      this.qaEnemyComboTimer = DAMAGE_CONFIG.comboWindowSec;
+      this.combo2Timer = DAMAGE_CONFIG.comboWindowSec;
     }
   }
 
@@ -1921,14 +1968,8 @@ export class GameEngine {
           this.player2.grabbedPos = null;
           this.player2.grabbedTileColor = null;
         }
-        // Painter 10% passive: the sender rolled it and sent the result, so
-        // both sides paint the same (mirrored) tiles.
-        if (d.painterProc) {
-          this.enemyBoard.paintAdjacentDominant(
-            d.col ?? this.player2.currentCol,
-            GRID_ROWS - 1 - (d.row ?? this.player2.currentRow)
-          );
-        }
+        // v3.1: 페인터 10% 랜덤 통일 패시브는 삭제됐다 (패킷의
+        // painterProc 필드는 무시한다).
         soundManager.playLaunch(mappedCluster.color, mappedCluster.tiles.length, mappedCluster.shapeType);
         this.particleSystem.emitLaunchParticles(this.player2.x, this.player2.y, '#FF3366');
         break;
@@ -1936,11 +1977,11 @@ export class GameEngine {
       case 'absorb': {
         // Monochrome absorb: non-red cluster evaporates into shield instead
         // of launching. Mirror the tile consumption + shield onto the
-        // remote player's copy.
+        // remote player's copy. v3.1: no discard cost, +3 shield (cap 18),
+        // 0.75s refill, 0.40s post-absorb delay (no emergency branch).
         const d = action.data as {
           tiles: { col: number; row: number }[];
           shieldGain?: number;
-          emergency?: boolean;
         };
         if (!d.tiles) break;
         const mapped: Cluster = {
@@ -1954,30 +1995,15 @@ export class GameEngine {
             row: GRID_ROWS - 1 - t.row,
           })),
         };
-        // Deadlock-Free Engine: an emergency absorb costs no stack and
-        // refills in 0.8s on the sender's side — mirror both here.
-        this.enemyBoard.launchCluster(
-          mapped,
-          d.emergency ? MONOCHROME_EMERGENCY_ABSORB_REFILL_SEC : MONOCHROME_ABSORB_REFILL_SEC
-        );
+        this.enemyBoard.launchCluster(mapped, MONOCHROME_ABSORB_REFILL_SEC);
         const gain =
           typeof d.shieldGain === 'number' ? d.shieldGain : MONOCHROME_ABSORB_GAIN;
         this.player2.shield = Math.min(MONOCHROME_SHIELD_MAX, this.player2.shield + gain);
-        // v3.0: mirror the sender's 1-stack absorb cost on the remote copy
-        // (an emergency absorb spends no stack, so the mirror must not
-        // decrement either).
-        if (!d.emergency) {
-          this.player2.discardStacks = Math.max(0, this.player2.discardStacks - 1);
-        }
         this.particleSystem.addFloatingText(
           this.player2.x,
           this.player2.y - 30,
-          d.emergency
-            ? 'EMERGENCY ABSORB!'
-            : gain > 0
-              ? `+${gain} SHIELD ABSORBED!`
-              : 'ABSORB COOLDOWN',
-          d.emergency ? '#FFFFFF' : '#33CCFF',
+          gain > 0 ? `+${gain} SHIELD ABSORBED!` : 'ABSORB COOLDOWN',
+          '#33CCFF',
           16
         );
         break;
@@ -2281,59 +2307,27 @@ export class GameEngine {
       return false;
     }
 
-    // Monochrome special rule
-    // Hotfix (2026-11-21): absorbed tiles refill in 1.0s (was 0.5s), and
-    // shield gain has a 2.0s internal cooldown — absorbing during the
-    // cooldown still evaporates the cluster but grants no shield.
-    // v3.0: an absorb costs 1 shared discard stack. With 0 stacks the
-    // absorb is blocked with rejection feedback (nothing evaporates).
-    // The stack is spent whenever the absorb executes — a cooldown absorb
-    // evaporates tiles too, just with no shield gain.
-    // Deadlock-Free Engine (2026-11-22): when the board has no
-    // launchable red cluster at all, the absorb is a free emergency
-    // rescue — no discard stack, no shield, 0.8s refill. The internal
-    // cooldown is a *shield-gain* cooldown, so it does not apply here
-    // (nothing is gained); the 0.8s refill is the throttle against
-    // repeated free absorbs.
+    // Monochrome special rule (v3.1): standing on a non-red cluster and
+    // pressing launch absorbs the foot cluster — no discard stack spent,
+    // +3 shield (cap 18), 0.75s refill, 0.40s post-absorb delay. The
+    // internal shield cooldown, the discard cost, and the emergency
+    // (no-red-cluster) branch are all deleted.
     if (actor.archetypeId === 'monochrome' && cluster.color !== 'red') {
-      const emergency = board.launchableClusterCount('red') === 0;
-      if (!emergency && actor.discardStacks <= 0) {
-        if (!fromBuffer) {
-          this.rejectActionFeedback('discard', playerNum);
-          this.particleSystem.addFloatingText(actor.x, actor.y - 30, 'NO DISCARD STACK!', '#94A3B8', 15);
-        }
-        return false;
-      }
-      let shieldGain = 0;
-      let refillSec = MONOCHROME_EMERGENCY_ABSORB_REFILL_SEC;
-      if (!emergency) {
-        actor.discardStacks -= 1;
-        shieldGain =
-          actor.absorbCooldownRemaining <= 0 ? MONOCHROME_ABSORB_GAIN : 0;
-        if (shieldGain > 0) {
-          actor.absorbCooldownRemaining = MONOCHROME_ABSORB_COOLDOWN_SEC;
-        }
-        refillSec = MONOCHROME_ABSORB_REFILL_SEC;
-      }
+      const shieldGain = actor.absorbShield();
       if (this.isOnline && broadcast && playerNum === 1) {
         networkManager.sendAction('absorb', {
           tiles: cluster.tiles.map((t) => ({ col: t.col, row: t.row })),
           shieldGain,
-          emergency,
         });
       }
-      board.launchCluster(cluster, refillSec);
-      actor.shield = Math.min(MONOCHROME_SHIELD_MAX, actor.shield + shieldGain);
+      board.launchCluster(cluster, MONOCHROME_ABSORB_REFILL_SEC);
+      if (this.mode === 'qa') this.qaShieldGained += shieldGain;
       soundManager.playSkill('monochrome');
       this.particleSystem.addFloatingText(
         actor.x,
         actor.y - 30,
-        emergency
-          ? 'EMERGENCY ABSORB!'
-          : shieldGain > 0
-            ? `+${shieldGain} SHIELD ABSORBED!`
-            : 'ABSORB COOLDOWN',
-        emergency ? '#FFFFFF' : '#33CCFF',
+        shieldGain > 0 ? `+${shieldGain} SHIELD ABSORBED!` : 'ABSORB COOLDOWN',
+        '#33CCFF',
         16
       );
       this.particleSystem.addShockwave(actor.x, actor.y, 70, '#33CCFF');
@@ -2346,10 +2340,6 @@ export class GameEngine {
       return false;
     }
 
-    // Painter passive roll happens once here; the result is sent with the
-    // launch so the remote side paints the same tiles.
-    const painterProc = actor.archetypeId === 'painter' && Math.random() < 0.1;
-
     if (playerNum === 1) {
       this.stats.shapesLaunched++;
       if (cluster.tiles.length > this.stats.maxClusterSize) {
@@ -2359,28 +2349,16 @@ export class GameEngine {
 
     const frontline = this.isFrontlineLaunch(ownerStr, cluster);
 
-    // v3.0 launch buffs — consumed here; the multipliers travel in the
+    // v3.1 launch buffs — consumed here; the multipliers travel in the
     // launch packet so the remote side applies the exact same damage/speed
     // instead of recomputing (its copy of the buff state lags by latency).
-    // Transporter swap-link: +15% damage, only on a 4+ cluster launch
-    // within 1.5s of a swap (a smaller launch does not consume it).
-    // Speedster blink: +20% damage, only on a 3+ cluster launch within
-    // 1.5s of a blink. Speedster dash: +10% speed on the first launch
-    // within 1.0s of a dash (any size).
+    // Transporter swap-link: +15% SPEED on the next launch of any size
+    // (no timer, armed flag). Speedster blink/dash buffs are deleted.
     let buffDmgMult = 1;
     let buffSpeedMult = 1;
-    const launchSize = cluster.tiles.length;
-    if (actor.swapBuffRemaining > 0 && launchSize >= 4) {
-      buffDmgMult *= TRANSPORTER_SWAP_DMG_MULT;
-      actor.swapBuffRemaining = 0;
-    }
-    if (actor.speedBuffRemaining > 0 && launchSize >= 3) {
-      buffDmgMult *= SPEEDSTER_FIRE_DMG_MULT;
-      actor.speedBuffRemaining = 0;
-    }
-    if (actor.dashSpeedBuffRemaining > 0) {
-      buffSpeedMult *= SPEEDSTER_DASH_SPEED_MULT;
-      actor.dashSpeedBuffRemaining = 0;
+    if (actor.swapSpeedArmed) {
+      buffSpeedMult *= TRANSPORTER_SWAP_SPEED_MULT;
+      actor.swapSpeedArmed = false;
     }
 
     if (this.isOnline && broadcast && playerNum === 1) {
@@ -2393,18 +2371,12 @@ export class GameEngine {
         },
         archetypeId: actor.archetypeId,
         overdrive: actor.overdriveActive,
-        painterProc,
         frontline,
         dmgMult: buffDmgMult,
         speedMult: buffSpeedMult,
         col: actor.currentCol,
         row: actor.currentRow,
       });
-    }
-
-    // Painter passive
-    if (painterProc) {
-      board.paintAdjacentDominant(actor.currentCol, actor.currentRow);
     }
 
     const proj = this.projectileMgr.createProjectile(
@@ -2449,9 +2421,8 @@ export class GameEngine {
       actor.grabbedTileColor = null;
     }
 
-    if (actor.overdriveActive) {
-      actor.overdriveActive = false;
-    }
+    // v3.1: Blood Overdrive is duration-based (3.0s) — it is NOT consumed
+    // by a launch anymore. The timer in update() turns it off.
 
     soundManager.playLaunch(cluster.color, cluster.tiles.length, cluster.shapeType);
     this.particleSystem.emitLaunchParticles(actor.x, actor.y, proj.glowColor);
@@ -2607,44 +2578,21 @@ export class GameEngine {
     const bypass = this.enemy.bypassAbsorb;
     this.enemy.bypassAbsorb = false;
 
-    // v2.3 monochrome passive: a non-red cluster evaporates into shield
+    // v3.1 monochrome passive: a non-red cluster evaporates into shield
     // instead of launching (mirrors the player rule), unless this launch
-    // is a wave core-defense counter.
-    // v3.0: the absorb costs 1 shared discard stack (same rule as the
-    // player). With 0 stacks the absorb is blocked and the cluster
-    // launches as a normal projectile instead of evaporating.
-    // Deadlock-Free Engine (2026-11-22): when the enemy board has no
-    // launchable red cluster at all, the absorb is a free emergency
-    // rescue — no stack, no shield, 0.8s refill (same rule as the
-    // player; the internal cooldown does not apply — nothing is gained).
-    const aiEmergency = this.enemyBoard.launchableClusterCount('red') === 0;
-    if (aiArchs.includes('monochrome') && cluster.color !== 'red' && !bypass && (this.enemy.discardStacks > 0 || aiEmergency)) {
-      // Hotfix (2026-11-21): same absorb nerf as the player — 1.0s refill,
-      // +8 shield, 2.0s internal cooldown on the gain. The stack is spent
-      // whenever the absorb executes, even during the cooldown.
-      let shieldGain = 0;
-      let refillSec = MONOCHROME_EMERGENCY_ABSORB_REFILL_SEC;
-      if (!aiEmergency) {
-        this.enemy.discardStacks -= 1;
-        shieldGain =
-          this.enemy.absorbCooldownRemaining <= 0 ? MONOCHROME_ABSORB_GAIN : 0;
-        if (shieldGain > 0) {
-          this.enemy.absorbCooldownRemaining = MONOCHROME_ABSORB_COOLDOWN_SEC;
-        }
-        refillSec = MONOCHROME_ABSORB_REFILL_SEC;
-      }
-      this.enemyBoard.launchCluster(cluster, refillSec);
-      this.enemy.shield = Math.min(MONOCHROME_SHIELD_MAX, this.enemy.shield + shieldGain);
+    // is a wave core-defense counter. v3.1: no discard cost, +3 shield
+    // (cap 18), 0.75s refill, 0.40s post-absorb delay. The emergency
+    // (no-red-cluster) branch is deleted.
+    if (aiArchs.includes('monochrome') && cluster.color !== 'red' && !bypass) {
+      const shieldGain = this.enemy.absorbShield();
+      this.enemyBoard.launchCluster(cluster, MONOCHROME_ABSORB_REFILL_SEC);
+      if (this.mode === 'qa') this.qaShieldGained += shieldGain;
       soundManager.playSkill('monochrome');
       this.particleSystem.addFloatingText(
         this.enemy.x,
         this.enemy.y - 30,
-        aiEmergency
-          ? 'EMERGENCY ABSORB!'
-          : shieldGain > 0
-            ? `+${shieldGain} SHIELD ABSORBED!`
-            : 'ABSORB COOLDOWN',
-        aiEmergency ? '#FFFFFF' : '#33CCFF',
+        shieldGain > 0 ? `+${shieldGain} SHIELD ABSORBED!` : 'ABSORB COOLDOWN',
+        '#33CCFF',
         16
       );
       this.particleSystem.addShockwave(this.enemy.x, this.enemy.y, 70, '#33CCFF');
@@ -2683,27 +2631,21 @@ export class GameEngine {
       overdrive,
       this.isFrontlineLaunch('enemy', cluster)
     );
-    // v3.0: consume the AI's launch buffs on its next launch, same rule
-    // as the player — swap-link +15% damage on 4+ clusters, blink +20%
-    // damage on 3+ clusters. (The AI has no dash buff.)
-    const aiLaunchSize = cluster.tiles.length;
-    if (this.enemy.swapBuffRemaining > 0 && aiLaunchSize >= 4) {
-      aiProj.damagePerCell *= TRANSPORTER_SWAP_DMG_MULT;
-      this.enemy.swapBuffRemaining = 0;
+    // v3.1: consume the AI's launch buff on its next launch, same rule
+    // as the player — transporter swap-link +15% SPEED on the next launch
+    // of any size (no timer). Speedster blink/dash buffs are deleted.
+    if (this.enemy.swapSpeedArmed) {
+      aiProj.vy *= TRANSPORTER_SWAP_SPEED_MULT;
+      aiProj.speedMultiplier *= TRANSPORTER_SWAP_SPEED_MULT;
+      this.enemy.swapSpeedArmed = false;
     }
-    if (this.enemy.speedBuffRemaining > 0 && aiLaunchSize >= 3) {
-      aiProj.damagePerCell *= SPEEDSTER_FIRE_DMG_MULT;
-      this.enemy.speedBuffRemaining = 0;
-    }
+    if (this.mode === 'qa') this.qaLaunchesP2++;
     this.enemyBoard.launchCluster(cluster);
-    // v2.3 painter passive: 10% chance to paint the foot cross dominant.
-    if (aiArchs.includes('painter') && Math.random() < 0.1) {
-      this.enemyBoard.paintAdjacentDominant(this.enemy.currentCol, this.enemy.currentRow);
-    }
+    // v3.1: 페인터 10% 랜덤 통일 패시브는 삭제됐다.
     // v2.2: boss overdrive lasts exactly one launch (old bug: stayed on
-    // until the battle ended). The monochrome skill overdrive is the same.
+    // until the battle ended). The monochrome skill overdrive is
+    // duration-based now (3.0s) and is NOT cleared here.
     if (this.enemy.isBossOverdrive) this.enemy.isBossOverdrive = false;
-    if (this.enemy.overdriveActive) this.enemy.overdriveActive = false;
     soundManager.playLaunch(cluster.color, cluster.tiles.length, cluster.shapeType);
     this.particleSystem.emitLaunchParticles(this.enemy.x, this.enemy.y, '#FF3366');
     this.particleSystem.addShockwave(this.enemy.x, this.enemy.y, 60, '#FF3366');
@@ -2813,7 +2755,7 @@ export class GameEngine {
     }
   }
 
-  // v3.0 sniper beam telegraph: queue a beam to fire 0.35s later (game
+  // v3.1 sniper beam telegraph: queue a beam to fire 0.20s later (game
   // time). The renderer draws the red aim line while it is pending.
   private enqueueBeam(owner: 'player' | 'enemy', col: number) {
     this.beamPending.push({ owner, col, fireAt: this.gameTime + BEAM_TELEGRAPH_SEC });
@@ -3041,6 +2983,9 @@ export class GameEngine {
     const playerCDMult =
       (this.player.archetypeId === 'speedster' ? 1.5 : 1.0) * collapseRefillMult * gangupMult;
     const isSniper = this.player.archetypeId === 'sniper';
+    // v3.1: 모노크롬 보드는 리필 적색 가중치 x1.30 (그 외 1.0).
+    this.playerBoard.redRefillWeight =
+      this.player.archetypeId === 'monochrome' ? ARCHETYPE_CONFIG.monochrome.redRefillWeight : 1;
     const playerRefilled = this.playerBoard.update(dt, playerCDMult, isSniper);
 
     const enemyCDMult =
@@ -3056,6 +3001,12 @@ export class GameEngine {
       this.mode === 'multi'
         ? this.player2?.archetypeId === 'sniper'
         : this.enemy.archetypes.includes('sniper');
+    // v3.1: 적 보드도 모노크롬이면 리필 적색 가중치 x1.30.
+    const enemyIsMono =
+      this.mode === 'multi'
+        ? this.player2?.archetypeId === 'monochrome'
+        : this.enemy.archetypes.includes('monochrome');
+    this.enemyBoard.redRefillWeight = enemyIsMono ? ARCHETYPE_CONFIG.monochrome.redRefillWeight : 1;
     const enemyRefilled =
       this.mode === 'royale' || this.isArcade
         ? false
@@ -3206,6 +3157,9 @@ export class GameEngine {
         // crisis flag (launch wait -20% in the last stand).
         this.enemy.bossCoreHp = this.enemyCore.hp;
         this.enemy.coreCrisis = this.enemyCore.collapsed;
+        // v3.1: 적 AI의 스나이퍼 퀵샷 가중치가 콤보 타이머를 읽는다.
+        this.enemy.comboTimer = this.combo2Timer;
+        this.enemy.comboCount = this.combo2Count;
         this.enemy.update(
           dt,
           this.renderer.enemyOriginX,
@@ -3569,7 +3523,7 @@ export class GameEngine {
         if (!p.comboAwarded) {
           p.comboAwarded = true;
           this.comboCount++;
-          this.comboTimer = 4.0;
+          this.comboTimer = DAMAGE_CONFIG.comboWindowSec;
           this.comboMax = Math.max(this.comboMax, this.comboCount);
           this.stats.maxCombo = this.comboMax;
           this.comboCutin(this.comboCount, this.player.archetypeId);
@@ -3909,28 +3863,54 @@ export class GameEngine {
             // with no hit resolution at all — no combo, no cell loss, no
             // floating text. (Dash evasion keeps its old consume behavior.)
             if (targetOpponent.invincibleTimer > 0) continue;
-            // Consecutive hit combo scaling (v2.2 balance: a sniper 1-2
-            // cell snipe does not raise the combo or refresh its timer —
-            // the hit still deals damage at the current multiplier).
+            // v3.1 저스트 대시: 대시 중 셀과 겹치면 대시당 1회 보너스
+            // (디스카드 +1, 스킬 쿨 -1.0s) + 'JUST!' 표시. 대시는
+            // takeDamage를 막으므로 피해는 없고, 콤보·셀 소모는 그대로
+            // 진행된다.
+            if (targetOpponent.dashDurationRemaining > 0 && targetOpponent.tryJustDodge()) {
+              this.particleSystem.addFloatingText(
+                targetOpponent.x,
+                targetOpponent.y - 50,
+                'JUST!',
+                '#FFFFFF',
+                20
+              );
+            }
+            // Consecutive hit combo scaling (v3.1: a sniper 1-2 cell
+            // quick shot refreshes the timer but does not raise the
+            // count; the beam awards +2. The hit still deals damage at
+            // the current multiplier).
             // Hotfix (2026-11-21): one projectile awards at most +1
             // combo, however many of its cells connect.
             if (countsForCombo(p.archetypeId, p.cells.length, p.isBeam) && !p.comboAwarded) {
               p.comboAwarded = true;
-              this.comboCount++;
-              this.comboTimer = 4.0;
+              this.comboCount += comboGainForHit(p.isBeam);
+              this.comboTimer = DAMAGE_CONFIG.comboWindowSec;
               this.comboMax = Math.max(this.comboMax, this.comboCount);
               this.stats.maxCombo = this.comboMax;
               this.comboCutin(this.comboCount, this.player.archetypeId);
+            } else if (comboTimerOnly(p.archetypeId, p.cells.length, p.isBeam) && !p.comboAwarded) {
+              p.comboAwarded = true;
+              this.comboTimer = DAMAGE_CONFIG.comboWindowSec;
             }
 
             const mult = this.comboMultiplier;
-            // v2.2 anti-instant-kill: one direct hit deals at most 30
-            // (v3.0: was 35).
-            const finalDmg = Math.min(MAX_SINGLE_HIT_DMG, Math.round(p.damagePerCell * mult));
+            // v3.1 soft cap + 메테오 통합 캡: 직격과 메테오 AOE를 합산해
+            // 소프트캡(26/42)을 1회만 적용한다. 직격 문구에 합산 피해가
+            // 표시되고, 메테오 문구는 숫자 없이 유지한다.
+            const directDmg = Math.round(p.damagePerCell * mult);
+            const meteorDmg =
+              p.shapeType === 'meteor' && !p.isMeteorExploding
+                ? Math.round(p.damagePerCell * p.cells.length * mult)
+                : 0;
+            const finalDmg = applyPlayerSoftCap(directDmg + meteorDmg);
             targetOpponent.takeDamage(finalDmg, true);
             this.stats.damageDealt += finalDmg;
             targetOpponent.knockbackY = -180;
             cell.destroyed = true;
+            if (this.mode === 'qa') {
+              this.qaMaxSingleHitPlayer = Math.max(this.qaMaxSingleHitPlayer, finalDmg);
+            }
 
             this.hitstopTimer = 0.05 + Math.min(0.04, this.comboCount * 0.005);
             this.screenShake = 0.25 + Math.min(0.35, this.comboCount * 0.03);
@@ -3960,12 +3940,9 @@ export class GameEngine {
               18 + Math.min(10, this.comboCount * 1.2)
             );
 
-            // v3.0: a sniper 1-2 cell snipe applies no status effect —
-            // no yellow slow/contamination, no red tile destruction. The
-            // Piercing Beam is exempt (isBeam: it is a skill, and keeps
-            // its old behavior).
-            const appliesStatusEffect =
-              !(p.archetypeId === 'sniper' && p.cells.length <= 2 && !p.isBeam);
+            // v3.1 공용 규칙: 색상 특수 효과(황색 감속·오염, 적색 타일
+            // 파괴)는 3칸+ 발사 또는 빔에만 적용된다.
+            const appliesStatusEffect = p.cells.length >= 3 || !!p.isBeam;
             if (appliesStatusEffect && p.color === 'yellow') {
               targetOpponent.slowTimer = 2.0;
               // Deterministic contamination around the hit cell: the
@@ -3982,18 +3959,11 @@ export class GameEngine {
               }
             }
             if (p.shapeType === 'meteor' && !p.isMeteorExploding) {
+              // v3.1: 메테오 AOE는 이미 위에서 직격과 합산·캡 적용됐다 —
+              // 여기서는 폭발 연출만 (별도 takeDamage 없음).
               p.isMeteorExploding = true;
-              // v3.0: the meteor AOE is table-based — the projectile's
-              // full table total (damagePerCell x cells) x the combo,
-              // capped at 30. (Was a fixed 15 x combo.)
-              const meteorDmg = Math.min(
-                MAX_SINGLE_HIT_DMG,
-                Math.round(p.damagePerCell * p.cells.length * mult)
-              );
-              targetOpponent.takeDamage(meteorDmg, true);
-              this.stats.damageDealt += meteorDmg;
               this.particleSystem.addShockwave(cellCenterX, cellCenterY, 160, '#FF5500');
-              this.particleSystem.addFloatingText(targetOpponent.x, targetOpponent.y - 50, `METEOR -${meteorDmg} AOE!`, '#FF5500', 20);
+              this.particleSystem.addFloatingText(targetOpponent.x, targetOpponent.y - 50, 'METEOR AOE!', '#FF5500', 20);
             }
 
             // v3.0: 0.18s consecutive-hit protection after a direct hit
@@ -4008,11 +3978,23 @@ export class GameEngine {
         // 1b. Rear core hit: a cell that passed through the central 5
         // columns (3-7) and behind the enemy board strikes the core.
         // Combo and frontline bonuses apply; red/yellow status effects do not.
-        // v3.0 disruption lanes: a cell that passed the enemy board in a
-        // side lane (cols 0, 1, 7, 8) destroys the farthest active tile
-        // in that column instead of hitting the core (the cell is consumed
-        // either way). Arcade modes have their own impact rules, so the
-        // disruption lanes do not apply there.
+        // v3.1 side lanes (balance.ts laneResolution): a projectile whose
+        // surviving cells touch a core lane (cols 3-7, 1-indexed) hits
+        // the core only — side cells pass through untouched. A projectile
+        // purely in side lanes (cols 1, 2, 8, 9) with 3+ cells locks the
+        // largest active cluster's tile in each side column for 2.5s
+        // (the cell is consumed either way). 1-2 side cells pass through
+        // with no effect. Arcade modes have their own impact rules, so
+        // the side-lane rule does not apply there.
+        // v3.1 side lanes (balance.ts laneResolution): computed ONCE per
+        // projectile from its surviving cells — a per-cell recompute
+        // would flip the verdict as core-lane cells get destroyed.
+        const entryCells = p.cells.filter((c) => !c.destroyed);
+        const entryCols = entryCells
+          .map((c) => Math.floor((p.x + c.relCol * (cellW + gap) + cellW / 2 - this.renderer.enemyOriginX) / (cellW + gap)))
+          .filter((c) => c >= 0 && c <= 8);
+        const entryResolution = laneResolution(entryCells.length, entryCols);
+        let sideLaneLocked = false;
         for (const cell of p.cells) {
           if (cell.destroyed) continue;
           const cellLeft = p.x + cell.relCol * (cellW + gap);
@@ -4020,46 +4002,73 @@ export class GameEngine {
           const cellCenterX = cellLeft + cellW / 2;
           const cellCenterY = cellTop + cellH / 2;
           const col = Math.floor((cellCenterX - this.renderer.enemyOriginX) / (cellW + gap));
-          if (!this.isArcade && cellCenterY < this.renderer.enemyOriginY && col >= 0 && col <= 8 && (col <= 1 || col >= 7)) {
-            if (this.enemyBoard.destroyBackTile(col, 'top')) {
+          if (!this.isArcade && cellCenterY < this.renderer.enemyOriginY && col >= 0 && col <= 8) {
+            if (entryResolution === 'core') {
+              // Side cells pass through untouched — only core-lane cells
+              // fall through to the core hit below.
+              if (col <= 1 || col >= 7) continue;
+            } else if (entryResolution === 'lock') {
+              // Pure side lane, 3+ cells: lock one tile per distinct
+              // side column (once per projectile).
+              if (!sideLaneLocked) {
+                sideLaneLocked = true;
+                const lockedCols = new Set<number>();
+                for (const sc of entryCols) {
+                  if ((sc <= 1 || sc >= 7) && !lockedCols.has(sc)) {
+                    lockedCols.add(sc);
+                    this.enemyBoard.lockLargestClusterTileInColumn(sc, DAMAGE_CONFIG.sideLaneLockSec);
+                  }
+                }
+              }
               cell.destroyed = true;
               this.particleSystem.addFloatingText(
                 cellCenterX,
                 this.renderer.enemyOriginY - 10,
-                'DISRUPT!',
+                'LOCK!',
                 '#A78BFA',
                 15
               );
+              continue;
+            } else {
+              // 1-2 side cells: no effect, pass through.
+              continue;
             }
-            continue;
           }
           if (cellCenterY < this.renderer.enemyOriginY && col >= 2 && col <= 6) {
-            // v2.2 balance: a sniper 1-2 cell snipe does not raise the
-            // combo or refresh its timer (damage still applies).
+            // v3.1: 스나이퍼 퀵샷은 타이머만 유지하고 카운트는 올리지
+            // 않는다; 빔은 +2. (아래 참조)
             // Hotfix (2026-11-21): one projectile awards at most +1
             // combo, however many of its cells connect.
             if (countsForCombo(p.archetypeId, p.cells.length, p.isBeam) && !p.comboAwarded) {
               p.comboAwarded = true;
-              this.comboCount++;
-              this.comboTimer = 4.0;
+              this.comboCount += comboGainForHit(p.isBeam);
+              this.comboTimer = DAMAGE_CONFIG.comboWindowSec;
               this.comboMax = Math.max(this.comboMax, this.comboCount);
               this.stats.maxCombo = this.comboMax;
               this.comboCutin(this.comboCount, this.player.archetypeId);
+            } else if (comboTimerOnly(p.archetypeId, p.cells.length, p.isBeam) && !p.comboAwarded) {
+              p.comboAwarded = true;
+              this.comboTimer = DAMAGE_CONFIG.comboWindowSec;
             }
             const mult = this.comboMultiplier;
             // 90s+ core hits deal double damage.
             const coreMult = this.gameTime >= 90 ? 2 : 1;
-            // v3.0: sniper 1-2 cell projectiles deal 40% to the core
-            // (was 50%). One core hit deals at most 55 (was 60).
-            const finalDmg = Math.min(
-              MAX_CORE_HIT_DMG,
-              Math.round(
-                p.damagePerCell * mult * coreMult * sniperCoreDamageMult(p.archetypeId, p.cells.length)
-              )
+            // v3.1: 스나이퍼 1-2칸은 코어에 50%. 코어 단발은 소프트캡
+            // (50/70; 90초+ 2배 시 100/140) + 메테오 통합 캡.
+            const coreDirect = Math.round(
+              p.damagePerCell * mult * coreMult * sniperCoreDamageMult(p.archetypeId, p.cells.length)
             );
+            const coreMeteor =
+              p.shapeType === 'meteor' && !p.isMeteorExploding
+                ? Math.round(p.damagePerCell * p.cells.length * mult * coreMult)
+                : 0;
+            const finalDmg = applyCoreSoftCap(coreDirect + coreMeteor, this.gameTime >= 90);
             this.damageCore('enemy', finalDmg);
             this.stats.damageDealt += finalDmg;
             cell.destroyed = true;
+            if (this.mode === 'qa') {
+              this.qaMaxSingleHitCore = Math.max(this.qaMaxSingleHitCore, finalDmg);
+            }
             this.hitstopTimer = 0.05;
             this.screenShake = 0.25;
             soundManager.playHit(true, this.comboCount);
@@ -4072,18 +4081,10 @@ export class GameEngine {
               20
             );
             if (p.shapeType === 'meteor' && !p.isMeteorExploding) {
+              // v3.1: 메테오 AOE는 이미 위에서 직격과 합산·캡 적용됐다.
               p.isMeteorExploding = true;
-              // v3.0: the meteor AOE is table-based — the projectile's
-              // full table total x the combo x the core multiplier,
-              // capped at 55. (Was a fixed 15 x combo.)
-              const meteorDmg = Math.min(
-                MAX_CORE_HIT_DMG,
-                Math.round(p.damagePerCell * p.cells.length * mult * coreMult)
-              );
-              this.damageCore('enemy', meteorDmg);
-              this.stats.damageDealt += meteorDmg;
               this.particleSystem.addShockwave(cellCenterX, cellCenterY, 160, '#FF5500');
-              this.particleSystem.addFloatingText(cellCenterX, cellCenterY - 30, `METEOR -${meteorDmg} AOE!`, '#FF5500', 20);
+              this.particleSystem.addFloatingText(cellCenterX, cellCenterY - 30, 'METEOR AOE!', '#FF5500', 20);
             }
             this.triggerStateUpdate();
           }
@@ -4106,6 +4107,17 @@ export class GameEngine {
             // 0.3s collapse-push protection) is up, the cell passes through
             // with no hit resolution at all.
             if (this.player.invincibleTimer > 0) continue;
+            // v3.1 저스트 대시: 대시 중 셀과 겹치면 대시당 1회 보너스
+            // (디스카드 +1, 스킬 쿨 -1.0s) + 'JUST!' 표시.
+            if (this.player.dashDurationRemaining > 0 && this.player.tryJustDodge()) {
+              this.particleSystem.addFloatingText(
+                this.player.x,
+                this.player.y - 50,
+                'JUST!',
+                '#FFFFFF',
+                20
+              );
+            }
             // QA SIM: 적측 콤보를 추적한다 (위에서 combo2 카운터도 함께
             // 올린다 — QA 대칭, 2026-12-05).
             if (this.mode === 'qa') this.qaTrackEnemyCombo(p);
@@ -4118,30 +4130,42 @@ export class GameEngine {
             // enemy combo scales damage exactly like the player's.
             let dmg = p.damagePerCell;
             if (this.mode === 'multi' || this.mode === 'royale' || this.mode === 'qa') {
-              // v2.2 balance: a sniper 1-2 cell snipe does not raise the
-              // combo or refresh its timer (damage still scales with the
-              // current streak).
+              // v3.1: 스나이퍼 퀵샷은 타이머만 유지하고 카운트는 올리지
+              // 않는다; 빔은 +2. (QA에서는 위 qaTrackEnemyCombo가 이미
+              // 처리했고 comboAwarded가 서 있어 여기는 건너뛴다.)
               // Hotfix (2026-11-21): one projectile awards at most +1
               // combo, however many of its cells connect.
               if (countsForCombo(p.archetypeId, p.cells.length, p.isBeam) && !p.comboAwarded) {
                 p.comboAwarded = true;
-                this.combo2Count++;
-                this.combo2Timer = 4.0;
+                this.combo2Count += comboGainForHit(p.isBeam);
+                this.combo2Timer = DAMAGE_CONFIG.comboWindowSec;
                 this.combo2Max = Math.max(this.combo2Max, this.combo2Count);
                 if (this.combo2Count === 7 && this.player2) this.showCutin(this.player2.archetypeId, 'COMBO x7', 1200);
+              } else if (comboTimerOnly(p.archetypeId, p.cells.length, p.isBeam) && !p.comboAwarded) {
+                p.comboAwarded = true;
+                this.combo2Timer = DAMAGE_CONFIG.comboWindowSec;
               }
               if (!this.isOnline) {
                 dmg = Math.round(p.damagePerCell * this.combo2Multiplier);
               }
             }
-            // v2.2 anti-instant-kill: one direct hit deals at most 30
-            // (v3.0: was 35). Round here: damagePerCell is a float share
-            // of the v3.0 table total, so an unrounded value would show
-            // as a fractional HP loss in single mode.
-            dmg = Math.min(MAX_SINGLE_HIT_DMG, Math.round(dmg));
+            // v3.1 soft cap + 메테오 통합 캡: 직격과 메테오 AOE(QA에서만
+            // 적 메테오 AOE가 존재한다 — 싱글·멀티·로얄은 기존 동작
+            // 유지)를 합산해 소프트캡(26/42)을 1회만 적용한다. Round
+            // here: damagePerCell is a float share of the table total,
+            // so an unrounded value would show as a fractional HP loss
+            // in single mode.
+            const meteorDmg =
+              this.mode === 'qa' && p.shapeType === 'meteor' && !p.isMeteorExploding
+                ? Math.round(p.damagePerCell * p.cells.length * this.combo2Multiplier)
+                : 0;
+            dmg = applyPlayerSoftCap(Math.round(dmg) + meteorDmg);
             if (p.fromPlayerId) this.lastHitBy = p.fromPlayerId;
             this.player.takeDamage(dmg, true);
             this.stats.damageTaken += dmg;
+            if (this.mode === 'qa') {
+              this.qaMaxSingleHitPlayer = Math.max(this.qaMaxSingleHitPlayer, dmg);
+            }
             this.player.knockbackY = 180;
             cell.destroyed = true;
 
@@ -4154,11 +4178,9 @@ export class GameEngine {
               networkManager.sendAction('hit', { newHp: this.player.hp, dmg });
             }
 
-            // v3.0: a sniper 1-2 cell snipe applies no status effect
-            // (no red tile destruction, no yellow slow/contamination).
-            // The Piercing Beam is exempt (isBeam: a skill, old behavior).
-            const appliesStatusEffect =
-              !(p.archetypeId === 'sniper' && p.cells.length <= 2 && !p.isBeam);
+            // v3.1 공용 규칙: 색상 특수 효과(적색 타일 파괴, 황색 감속·
+            // 오염)는 3칸+ 발사 또는 빔에만 적용된다.
+            const appliesStatusEffect = p.cells.length >= 3 || !!p.isBeam;
             if (appliesStatusEffect && p.color === 'red') {
               const pTile = this.playerBoard.tiles[this.player.currentRow]?.[this.player.currentCol];
               if (pTile) {
@@ -4172,20 +4194,13 @@ export class GameEngine {
               this.playerBoard.contaminateAt(this.player.currentCol, this.player.currentRow);
             }
             // QA 대칭 (2026-12-05): 적측 메테오도 P1과 동일하게 AOE를
-            // 준다 (수치·캡 동일: 캐릭터 최대 30). 싱글·멀티·로얄에서는
-            // 기존 동작 유지 (적 메테오 AOE 없음).
+            // 준다. 싱글·멀티·로얄에서는 기존 동작 유지 (적 메테오
+            // AOE 없음). v3.1: AOE는 이미 위에서 직격과 합산·캡
+            // 적용됐다 — 여기서는 폭발 연출만 (별도 takeDamage 없음).
             if (this.mode === 'qa' && p.shapeType === 'meteor' && !p.isMeteorExploding) {
               p.isMeteorExploding = true;
-              // v3.0: 메테오 AOE는 테이블 기반 — 투사체 전체 테이블
-              // 총합 x 콤보, 상한 30 (P1 직접 명중 AOE와 동일).
-              const meteorDmg = Math.min(
-                MAX_SINGLE_HIT_DMG,
-                Math.round(p.damagePerCell * p.cells.length * this.combo2Multiplier)
-              );
-              this.player.takeDamage(meteorDmg, true);
-              this.stats.damageTaken += meteorDmg;
               this.particleSystem.addShockwave(cellCenterX, cellCenterY, 160, '#FF5500');
-              this.particleSystem.addFloatingText(this.player.x, this.player.y - 50, `METEOR -${meteorDmg} AOE!`, '#FF5500', 20);
+              this.particleSystem.addFloatingText(this.player.x, this.player.y - 50, 'METEOR AOE!', '#FF5500', 20);
             }
             // v3.0: 0.18s consecutive-hit protection after a direct hit
             // (was 0.15s).
@@ -4194,12 +4209,18 @@ export class GameEngine {
         }
 
         // 2b. Rear core hit on my core (central 5 columns, behind my board).
-        // v3.0 disruption lanes: a cell that passed my board in a side
-        // lane (cols 0, 1, 7, 8) destroys the farthest active tile in
-        // that column instead of hitting my core. Arcade modes have their
-        // own impact rules, so the disruption lanes do not apply there
-        // (royale incoming projectiles use this same path, so they do
-        // disrupt).
+        // v3.1 side lanes: same rule as 1b (balance.ts laneResolution) —
+        // core-lane cells hit the core only, pure side 3+ cells lock one
+        // tile per side column for 2.5s, 1-2 side cells pass through.
+        // Arcade modes have their own impact rules, so the side-lane
+        // rule does not apply there (royale incoming projectiles use
+        // this same path, so they do lock).
+        const entryCells2 = p.cells.filter((c) => !c.destroyed);
+        const entryCols2 = entryCells2
+          .map((c) => Math.floor((p.x + c.relCol * (cellW + gap) + cellW / 2 - this.renderer.playerOriginX) / (cellW + gap)))
+          .filter((c) => c >= 0 && c <= 8);
+        const entryResolution2 = laneResolution(entryCells2.length, entryCols2);
+        let sideLaneLocked2 = false;
         for (const cell of p.cells) {
           if (cell.destroyed) continue;
           const cellLeft = p.x + cell.relCol * (cellW + gap);
@@ -4208,18 +4229,32 @@ export class GameEngine {
           const cellCenterY = cellTop + cellH / 2;
           const col = Math.floor((cellCenterX - this.renderer.playerOriginX) / (cellW + gap));
           const boardBottom = this.renderer.playerOriginY + GRID_ROWS * (cellH + gap) - gap;
-          if (!this.isArcade && cellCenterY > boardBottom && col >= 0 && col <= 8 && (col <= 1 || col >= 7)) {
-            if (this.playerBoard.destroyBackTile(col, 'bottom')) {
+          if (!this.isArcade && cellCenterY > boardBottom && col >= 0 && col <= 8) {
+            if (entryResolution2 === 'core') {
+              if (col <= 1 || col >= 7) continue;
+            } else if (entryResolution2 === 'lock') {
+              if (!sideLaneLocked2) {
+                sideLaneLocked2 = true;
+                const lockedCols = new Set<number>();
+                for (const sc of entryCols2) {
+                  if ((sc <= 1 || sc >= 7) && !lockedCols.has(sc)) {
+                    lockedCols.add(sc);
+                    this.playerBoard.lockLargestClusterTileInColumn(sc, DAMAGE_CONFIG.sideLaneLockSec);
+                  }
+                }
+              }
               cell.destroyed = true;
               this.particleSystem.addFloatingText(
                 cellCenterX,
                 boardBottom + 10,
-                'DISRUPT!',
+                'LOCK!',
                 '#A78BFA',
                 15
               );
+              continue;
+            } else {
+              continue;
             }
-            continue;
           }
           if (cellCenterY > boardBottom && col >= 2 && col <= 6) {
             // QA SIM: 적측 콤보를 추적한다 (위에서 combo2 카운터도 함께
@@ -4227,33 +4262,43 @@ export class GameEngine {
             if (this.mode === 'qa') this.qaTrackEnemyCombo(p);
             let dmg = p.damagePerCell;
             if (this.mode === 'multi' || this.mode === 'royale' || this.mode === 'qa') {
-              // v2.2 balance: a sniper 1-2 cell snipe does not raise the
-              // combo or refresh its timer (damage still scales with the
-              // current streak).
+              // v3.1: 스나이퍼 퀵샷은 타이머만 유지하고 카운트는 올리지
+              // 않는다; 빔은 +2. (QA에서는 위 qaTrackEnemyCombo가 이미
+              // 처리했고 comboAwarded가 서 있어 여기는 건너뛴다.)
               // Hotfix (2026-11-21): one projectile awards at most +1
               // combo, however many of its cells connect.
               if (countsForCombo(p.archetypeId, p.cells.length, p.isBeam) && !p.comboAwarded) {
                 p.comboAwarded = true;
-                this.combo2Count++;
-                this.combo2Timer = 4.0;
+                this.combo2Count += comboGainForHit(p.isBeam);
+                this.combo2Timer = DAMAGE_CONFIG.comboWindowSec;
                 this.combo2Max = Math.max(this.combo2Max, this.combo2Count);
                 if (this.combo2Count === 7 && this.player2) this.showCutin(this.player2.archetypeId, 'COMBO x7', 1200);
+              } else if (comboTimerOnly(p.archetypeId, p.cells.length, p.isBeam) && !p.comboAwarded) {
+                p.comboAwarded = true;
+                this.combo2Timer = DAMAGE_CONFIG.comboWindowSec;
               }
               if (!this.isOnline) {
                 dmg = Math.round(p.damagePerCell * this.combo2Multiplier);
               }
             }
             const coreMult = this.gameTime >= 90 ? 2 : 1;
-            // v3.0: sniper 1-2 cell projectiles deal 40% to the core
-            // (was 50%). One core hit deals at most 55 (was 60).
-            const finalDmg = Math.min(
-              MAX_CORE_HIT_DMG,
-              Math.round(dmg * coreMult * sniperCoreDamageMult(p.archetypeId, p.cells.length))
-            );
+            // v3.1: 스나이퍼 1-2칸은 코어에 50%. 코어 단발은 소프트캡
+            // (50/70; 90초+ 2배 시 100/140) + 메테오 통합 캡 (적
+            // 메테오 코어 AOE는 QA에서만 존재 — 싱글·멀티·로얄은 기존
+            // 동작 유지).
+            const coreDirect = Math.round(dmg * coreMult * sniperCoreDamageMult(p.archetypeId, p.cells.length));
+            const coreMeteor =
+              this.mode === 'qa' && p.shapeType === 'meteor' && !p.isMeteorExploding
+                ? Math.round(p.damagePerCell * p.cells.length * this.combo2Multiplier * coreMult)
+                : 0;
+            const finalDmg = applyCoreSoftCap(coreDirect + coreMeteor, this.gameTime >= 90);
             if (p.fromPlayerId) this.lastHitBy = p.fromPlayerId;
             const newHp = this.damageCore('player', finalDmg);
             this.stats.damageTaken += finalDmg;
             cell.destroyed = true;
+            if (this.mode === 'qa') {
+              this.qaMaxSingleHitCore = Math.max(this.qaMaxSingleHitCore, finalDmg);
+            }
             this.hitstopTimer = 0.05;
             this.screenShake = 0.25;
             soundManager.playHit(true, this.combo2Count);
@@ -4271,21 +4316,14 @@ export class GameEngine {
             if (this.isOnline && this.mode !== 'royale') {
               networkManager.sendAction('core_hit', { newHp, dmg: finalDmg });
             }
-            // QA 대칭 (2026-12-05): 적측 메테오 코어 AOE도 P1과 동일하게
-            // (수치·캡 동일: 코어 최대 55). 싱글·멀티·로얄에서는 기존
-            // 동작 유지 (적 메테오 코어 AOE 없음).
+            // QA 대칭 (2026-12-05): 적측 메테오 코어 AOE도 P1과 동일하게.
+            // 싱글·멀티·로얄에서는 기존 동작 유지 (적 메테오 코어 AOE
+            // 없음). v3.1: AOE는 이미 위에서 직격과 합산·캡 적용됐다 —
+            // 여기서는 폭발 연출만.
             if (this.mode === 'qa' && p.shapeType === 'meteor' && !p.isMeteorExploding) {
               p.isMeteorExploding = true;
-              // v3.0: 메테오 AOE는 테이블 기반 — 투사체 전체 테이블
-              // 총합 x 콤보 x 코어 배율, 상한 55 (P1 코어 명중 AOE와 동일).
-              const meteorDmg = Math.min(
-                MAX_CORE_HIT_DMG,
-                Math.round(p.damagePerCell * p.cells.length * this.combo2Multiplier * coreMult)
-              );
-              this.damageCore('player', meteorDmg);
-              this.stats.damageTaken += meteorDmg;
               this.particleSystem.addShockwave(cellCenterX, cellCenterY, 160, '#FF5500');
-              this.particleSystem.addFloatingText(cellCenterX, cellCenterY - 30, `METEOR -${meteorDmg} AOE!`, '#FF5500', 20);
+              this.particleSystem.addFloatingText(cellCenterX, cellCenterY - 30, 'METEOR AOE!', '#FF5500', 20);
             }
             this.triggerStateUpdate();
           }

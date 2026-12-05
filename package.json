@@ -37,7 +37,8 @@
     "prebuild": "node scripts/decode-assets.mjs",
     "predev": "node scripts/decode-assets.mjs",
     "preview": "vite preview",
-    "start": "tsx server.ts"
+    "start": "tsx server.ts",
+    "gate": "npm run lint && npx tsx src/tests/invariants/run.ts && npm run build"
   },
   "type": "module",
   "version": "0.0.0"

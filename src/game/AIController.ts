@@ -4,7 +4,8 @@ import { ParticleSystem } from './ParticleSystem';
 import { soundManager } from '../audio/soundManager';
 import { STAGES, aiLevelStats } from './stages';
 import { AiLevel } from '../types/game';
-import { ARCHETYPES, DEFAULT_CORE_HP, DEFAULT_PLAYER_HP, MONOCHROME_SELF_DAMAGE, SPEEDSTER_FIRE_BUFF_SEC, TRANSPORTER_SWAP_BUFF_SEC } from './archetypes';
+import { ARCHETYPES, DEFAULT_CORE_HP, DEFAULT_PLAYER_HP } from './archetypes';
+import { ARCHETYPE_CONFIG, COMBAT_CONFIG, DAMAGE_CONFIG } from '../config/balance';
 
 // ---------------------------------------------------------------------------
 // v2.3 utility AI: per-archetype weight profiles + smart skill triggers +
@@ -23,14 +24,17 @@ export interface ScoreCtx {
   board: GridBoard;
   playerCol: number;
   shield: number;
-  // v3.0: monochrome absorb is worth scoring only when the AI still has
-  // a discard stack to spend on it (Phase 1 rule, shared with the player).
+  // v3.1: monochrome absorb no longer costs a discard stack (kept for
+  // interface stability; the scoring no longer reads them).
   discardStacks: number;
-  // Deadlock-Free Engine (2026-11-22): the board has no launchable red
-  // cluster, so an absorb is a free emergency rescue (no stack spent).
+  // Deadlock-Free Engine: kept for interface stability; v3.1 has no
+  // emergency-absorb branch anymore.
   emergencyAbsorb: boolean;
   bestSwap: SwapResult | null;
   dominantColor: TileColor;
+  // v3.1: the AI's own combo timer (seconds left). A sniper only chases
+  // 1~2 quick shots while a combo is about to expire (<= 1.0s).
+  comboTimer?: number;
 }
 
 export interface SkillTriggerCtx {
@@ -80,22 +84,33 @@ function profileFactors(id: ArchetypeId, cluster: Cluster, ctx: ScoreCtx): Recor
       if ([...cols].some((c) => c >= 2 && c <= 6)) f.center = 3.0;
       if (cluster.shapeType === 'wall') f.wall = 2.5;
       if (cluster.color === 'blue') f.blue = 2.0;
+      // v3.1: slow wall speed (x0.85) is offset by a slightly higher
+      // frontline weight (2.0 -> 2.3) and a predicted-position weight
+      // (the opponent's column).
+      if ([...rows].some((r) => r >= 3)) f.frontline = 2.3;
+      if (cols.has(ctx.playerCol)) f.align = 1.2;
       break;
     case 'sniper':
-      if (n <= 2) f.quick = 1.8;
+      // v3.1: 3+ clusters are preferred (base size already wins). A 1~2
+      // quick shot only scores when a combo is about to expire (<= 1.0s
+      // left) so the streak is maintained, not built.
+      if (n <= 2 && ctx.comboTimer !== undefined && ctx.comboTimer > 0 && ctx.comboTimer <= 1.0) f.quick = 2.5;
       if (cols.has(ctx.playerCol)) f.align = 2.5;
       break;
     case 'painter':
       if (cluster.color === ctx.dominantColor) f.dense = 2.5;
       if (n >= 5) f.big = 3.0;
+      // v3.1: slow 5+ speed (x0.82) is offset by slightly higher
+      // frontline / predicted-position weights.
+      if ([...rows].some((r) => r >= 3)) f.frontline = 1.3;
+      if (cols.has(ctx.playerCol)) f.align = 1.2;
       break;
     case 'transporter':
-      // v3.0: the swap bonus counts only when the swap completes a 4+
-      // cluster. A launch down a side lane (cols 0-1 / 7-8) also triggers
-      // the Phase 1 disruption lane, so side clusters score x1.5.
+      // v3.1: the swap bonus is speed on the next launch of any size —
+      // a swap completing a 3+ cluster scores x3.0 (was 4+).
       if (
         ctx.bestSwap &&
-        ctx.bestSwap.size >= 4 &&
+        ctx.bestSwap.size >= 3 &&
         tiles.some(
           (t) =>
             (t.col === ctx.bestSwap!.a.col && t.row === ctx.bestSwap!.a.row) ||
@@ -112,11 +127,16 @@ function profileFactors(id: ArchetypeId, cluster: Cluster, ctx: ScoreCtx): Recor
       break;
     case 'monochrome':
       if (cluster.color === 'red') f.redCluster = 3.5;
-      // Low shield: a non-red cluster is worth absorbing (+8 shield) —
-      // but only while a discard stack is left to spend on the absorb,
-      // or the board is in emergency mode (no launchable red cluster:
-      // the absorb is free, so stacks do not gate it).
-      if (ctx.shield < 20 && (ctx.discardStacks > 0 || ctx.emergencyAbsorb) && cluster.color !== 'red') f.absorb = 2.2;
+      // v3.1: red 3+ launches come first — a non-red cluster only scores
+      // as absorb fuel when NO launchable red 3+ cluster exists on the
+      // board and the shield is below its cap (18). No discard stack is
+      // spent on absorbs anymore.
+      if (cluster.color !== 'red' && ctx.shield < ARCHETYPE_CONFIG.monochrome.shieldCap) {
+        const hasRed3Plus = ctx.board.clusters.some(
+          (c) => c.isActivePad && c.color === 'red' && c.tiles.length >= 3
+        );
+        if (!hasRed3Plus) f.absorb = 2.2;
+      }
       break;
   }
   return f;
@@ -248,15 +268,14 @@ export function checkSkillTrigger(id: ArchetypeId, ctx: SkillTriggerCtx): boolea
       return empty >= 2;
     }
     case 'sniper': {
-      // Aligned with the player in the same column, or the player is in
-      // the open central 5 columns (0-based 2-6) where the beam can reach
-      // the core lane.
-      return ctx.playerCol === ctx.aiCol || (ctx.playerCol >= 2 && ctx.playerCol <= 6);
+      // v3.1: Piercing Beam fires first when the opponent is aligned in
+      // the same column (the old "open central columns" fallback is gone).
+      return ctx.playerCol === ctx.aiCol;
     }
     case 'painter': {
-      // Painting up to 3 tiles adjacent to the feet with the foot tile's
+      // Painting up to 4 tiles adjacent to the feet with the foot tile's
       // color (mirroring paintAdjacentFromFoot: up, down, left, right,
-      // first 3 active tiles; dominant color when the foot tile is empty)
+      // first 4 active tiles; dominant color when the foot tile is empty)
       // would complete a 5+ cluster.
       const footColor = board.tiles[ctx.aiRow]?.[ctx.aiCol]?.color ?? board.getDominantColor();
       const sim = colorGridOf(board);
@@ -268,7 +287,7 @@ export function checkSkillTrigger(id: ArchetypeId, ctx: SkillTriggerCtx): boolea
       ];
       const paintedCells: [number, number][] = [];
       for (const [c, r] of neighbors) {
-        if (paintedCells.length >= 3) break;
+        if (paintedCells.length >= 4) break;
         if (c < 0 || c >= GRID_COLS || r < 0 || r >= GRID_ROWS) continue;
         if (board.isTileLocked(c, r)) continue;
         if (!board.tiles[r]?.[c]?.color) continue;
@@ -305,10 +324,15 @@ export function checkSkillTrigger(id: ArchetypeId, ctx: SkillTriggerCtx): boolea
       });
     }
     case 'monochrome': {
-      // v3.0: Blood Overdrive fires only while the caster is above 30 HP
-      // (the cast costs 6 HP of self-damage, so the gate keeps the AI
-      // from overdriving itself into danger).
-      return ctx.hp > 30;
+      // v3.1: Blood Overdrive fires when a red 3+ cluster is ready to
+      // launch, or a red 3-completion is one swap away (the cast itself
+      // converts 3 tiles red). The old HP gate is gone — the cast no
+      // longer costs self-damage.
+      const hasRed3Plus = board.clusters.some(
+        (c) => c.isActivePad && c.color === 'red' && c.tiles.length >= 3
+      );
+      if (hasRed3Plus) return true;
+      return findBestSwap(board, 3, 'red') !== null;
     }
   }
 }
@@ -346,23 +370,31 @@ export class AIController {
   // PlayerCharacter). Return true when the skill actually fired.
   public onSkill?: (id: ArchetypeId) => boolean;
 
-  // v3.0: field defaults are the default character HP (120); setStage
+  // v3.0: field defaults are the default character HP (130); setStage
   // overrides them with the stage values in campaign/boss mode.
   public hp: number = DEFAULT_PLAYER_HP;
   public maxHp: number = DEFAULT_PLAYER_HP;
   // v2.2 Phase 2: diegetic HP bar residual (see PlayerCharacter.displayHp).
   public displayHp: number = DEFAULT_PLAYER_HP;
-  // Monochrome absorb shield (mirrors the player rule: +8 per absorbed
-  // non-red cluster, cap MONOCHROME_SHIELD_MAX, 2.0s internal cooldown).
+  // v3.1 monochrome absorb shield (+3 per absorb, cap 18 — mirrors the
+  // player rule in PlayerCharacter.absorbShield).
   public shield: number = 0;
-  // Hotfix (2026-11-21): monochrome absorb internal cooldown (seconds
-  // remaining, game time). While > 0 an absorb grants no shield.
+  // v3.1: monochrome absorb 후딜 (0.40s). 후딜 중 흡수는 발동하지 않는다.
   public absorbCooldownRemaining: number = 0;
-  // v2.2 balance: launch buff windows (seconds remaining, game time) —
-  // same rule as PlayerCharacter: transporter swap / speedster blink arm
-  // the 1.5s fire buff; GameEngine consumes them on the AI's next launch.
-  public swapBuffRemaining: number = 0;
-  public speedBuffRemaining: number = 0;
+  // v3.1: 트랜스포터 스왑 보너스 — 다음 발사 1회 탄속 +15% (타이머 없음).
+  public swapSpeedArmed: boolean = false;
+  // v3.1: Blood Overdrive 지속 시간 (3.0초). update()가 0이 되면
+  // overdriveActive를 끈다.
+  public overdriveRemaining: number = 0;
+  // v3.1: 저스트 대시 상태 (PlayerCharacter와 동일 인터페이스 — AI는
+  // 대시하지 않으므로 항상 false지만 엔진의 graze 훅이 양쪽을 동일하게
+  // 읽는다).
+  public dashDurationRemaining: number = 0;
+  public justDodgeTriggered: boolean = false;
+  // v3.1: AI 자신의 콤보 타이머 (엔진이 매 프레임 동기화한다). 스나이퍼
+  // 퀵샷 가중치가 이 값을 읽는다.
+  public comboTimer: number = 0;
+  public comboCount: number = 0;
   // v3.0: the AI's shared discard stacks (mirrors the player rule:
   // monochrome absorbs cost 1 stack; 0 stacks blocks the absorb).
   // Recharge is 1.2s per stack, same as PlayerCharacter.
@@ -437,6 +469,10 @@ export class AIController {
     this.shield = 0;
     this.absorbCooldownRemaining = 0;
     this.overdriveActive = false;
+    this.overdriveRemaining = 0;
+    this.justDodgeTriggered = false;
+    this.comboTimer = 0;
+    this.comboCount = 0;
     this.awakened = false;
     this.bossCoreHp = cfg.coreHp;
     this.bossCoreMaxHp = cfg.coreHp;
@@ -444,8 +480,7 @@ export class AIController {
     this.bossComboTimer = 0;
     this.bossComboAlt = false;
     this.skillCooldowns = {};
-    this.swapBuffRemaining = 0;
-    this.speedBuffRemaining = 0;
+    this.swapSpeedArmed = false;
     this.discardStacks = 3;
     this.discardRecharge = 0;
     this.bypassAbsorb = false;
@@ -508,24 +543,22 @@ export class AIController {
     for (const k of Object.keys(this.skillCooldowns) as ArchetypeId[]) {
       this.skillCooldowns[k] = Math.max(0, (this.skillCooldowns[k] ?? 0) - dt);
     }
-    // v2.2 balance: launch buff windows tick down with game time.
-    if (this.swapBuffRemaining > 0) {
-      this.swapBuffRemaining = Math.max(0, this.swapBuffRemaining - dt);
+    // v3.1: 오버드라이브 지속 시간을 틱한다.
+    if (this.overdriveRemaining > 0) {
+      this.overdriveRemaining = Math.max(0, this.overdriveRemaining - dt);
+      if (this.overdriveRemaining <= 0) this.overdriveActive = false;
     }
-    if (this.speedBuffRemaining > 0) {
-      this.speedBuffRemaining = Math.max(0, this.speedBuffRemaining - dt);
-    }
-    // Hotfix (2026-11-21): monochrome absorb internal cooldown.
+    // v3.1: 모노크롬 흡수 후딜 (0.40초).
     if (this.absorbCooldownRemaining > 0) {
       this.absorbCooldownRemaining = Math.max(0, this.absorbCooldownRemaining - dt);
     }
     // v3.0: shared discard stacks recharge 1.2s per stack (same rule as
     // PlayerCharacter) so the AI can absorb again after spending stacks.
-    if (this.discardStacks < 3) {
+    if (this.discardStacks < COMBAT_CONFIG.discardMaxStacks) {
       this.discardRecharge += dt;
-      if (this.discardRecharge >= 1.2) {
-        this.discardRecharge -= 1.2;
-        this.discardStacks = Math.min(3, this.discardStacks + 1);
+      if (this.discardRecharge >= COMBAT_CONFIG.discardRechargeSec) {
+        this.discardRecharge -= COMBAT_CONFIG.discardRechargeSec;
+        this.discardStacks = Math.min(COMBAT_CONFIG.discardMaxStacks, this.discardStacks + 1);
       }
     } else {
       this.discardRecharge = 0;
@@ -686,6 +719,7 @@ export class AIController {
             emergencyAbsorb: enemyBoard.launchableClusterCount('red') === 0,
             bestSwap,
             dominantColor: enemyBoard.getDominantColor(),
+            comboTimer: this.comboTimer,
           };
           let best: Cluster | null = null;
           let bestScore = -Infinity;
@@ -761,9 +795,9 @@ export class AIController {
       const dy = targetWorldY - this.y;
       const dist = Math.hypot(dx, dy);
 
-      // Passive move modifiers: transporter +15%; speedster +60% on yellow.
+      // Passive move modifiers: speedster +60% on yellow. (v3.1: the
+      // transporter +15% move passive is deleted.)
       let speed = baseMoveSpeed * this.speedMult;
-      if (this.archetypes.includes('transporter')) speed *= 1.15;
       const curTile = enemyBoard.tiles[this.currentRow]?.[this.currentCol];
       if (this.archetypes.includes('speedster') && curTile?.color === 'yellow') speed *= 1.6;
       if (this.slowTimer > 0) speed *= 0.6;
@@ -829,9 +863,8 @@ export class AIController {
         return true;
       }
       case 'wave': {
-        // v3.0: refill up to 3 empty tiles in the current row with blue
-        // (was: refill every cooldown tile in the row).
-        enemyBoard.refillRowBlue(this.currentRow, 3);
+        // v3.1: refill up to 5 empty tiles in the current row with blue.
+        enemyBoard.refillRowBlue(this.currentRow, ARCHETYPE_CONFIG.wave.skillRefillMaxTiles);
         particleSystem.addFloatingText(this.x, this.y - 30, 'TIDE SURGE!', '#33CCFF', 16);
         particleSystem.addShockwave(this.x, this.y, 100, '#33CCFF');
         return true;
@@ -843,9 +876,9 @@ export class AIController {
         return true;
       }
       case 'painter': {
-        // v3.0: paint up to 3 active tiles adjacent to the feet with the
-        // foot tile's color (was: paint the cross to the dominant color).
-        enemyBoard.paintAdjacentFromFoot(this.currentCol, this.currentRow, 3);
+        // v3.1: paint the cross 5 tiles (center + 4 adjacent) with the
+        // foot tile's color.
+        enemyBoard.paintAdjacentFromFoot(this.currentCol, this.currentRow, 4);
         particleSystem.addFloatingText(this.x, this.y - 30, 'CHROMA INFUSION!', '#FF8800', 16);
         particleSystem.addShockwave(this.x, this.y, 90, '#FF8800');
         return true;
@@ -856,9 +889,8 @@ export class AIController {
         enemyBoard.swapTiles(swap.a.col, swap.a.row, swap.b.col, swap.b.row);
         particleSystem.addFloatingText(this.x, this.y - 30, 'QUANTUM SWAP!', '#B57EDC', 16);
         particleSystem.addShockwave(this.x, this.y, 80, '#B57EDC');
-        // v2.2 balance: swap-link bonus — first launch within 1.5s deals
-        // +15% damage (same rule as the player transporter).
-        this.swapBuffRemaining = TRANSPORTER_SWAP_BUFF_SEC;
+        // v3.1: 스왑 보너스는 시간제한 없이 다음 발사 1회 탄속 +15%.
+        this.swapSpeedArmed = true;
         return true;
       }
       case 'speedster': {
@@ -866,14 +898,10 @@ export class AIController {
         return true;
       }
       case 'monochrome': {
-        enemyBoard.convertRandomToRed(3);
+        enemyBoard.convertRandomToRed(ARCHETYPE_CONFIG.monochrome.overdriveConvertTiles);
         this.overdriveActive = true;
-        // v3.0: casting Blood Overdrive costs 6 HP — unless the caster
-        // is at 10 HP or less, in which case no HP is spent (same rule
-        // as the player skill).
-        if (this.hp > 10) {
-          this.hp = Math.max(0, this.hp - MONOCHROME_SELF_DAMAGE);
-        }
+        // v3.1: 자해 페널티 삭제 — 오버드라이브는 3.0초간 지속된다.
+        this.overdriveRemaining = ARCHETYPE_CONFIG.monochrome.overdriveDurationSec;
         particleSystem.addFloatingText(this.x, this.y - 30, 'BLOOD OVERDRIVE!', '#FF0033', 18);
         particleSystem.addShockwave(this.x, this.y, 120, '#FF0033');
         return true;
@@ -907,15 +935,26 @@ export class AIController {
     this.x = boardOriginX + safeCol * colStep + cellW / 2;
     this.currentCol = safeCol;
     const tile = enemyBoard.tiles[this.currentRow]?.[safeCol];
-    if (tile) {
+    // v3.1: 잠긴 착지 타일은 황색으로 바뀌지 않는다 (비잠금 활성만 대상).
+    if (tile && !enemyBoard.isTileLocked(safeCol, this.currentRow)) {
       tile.cooldownRemaining = 0;
       tile.cooldownMax = 0;
       tile.color = 'yellow';
     }
-    // v3.0: a blink (speedster skill or boss PHASE BLINK) arms the 1.5s
-    // damage buff — the first 3+ cluster launch after the blink deals
-    // +20% damage (was +15% speed and +15% damage on any launch).
-    this.speedBuffRemaining = SPEEDSTER_FIRE_BUFF_SEC;
+    // v3.1: 착지 칸 + 인접 활성 타일 1칸(총 2칸)을 황색으로 바꾼다.
+    const blinkDirs = [[0, -1], [0, 1], [-1, 0], [1, 0]] as const;
+    for (const [dc, dr] of blinkDirs) {
+      const nc = safeCol + dc;
+      const nr = this.currentRow + dr;
+      if (nc < 0 || nc >= GRID_COLS || nr < 0 || nr >= GRID_ROWS) continue;
+      if (!enemyBoard.isTileActive(nc, nr)) continue;
+      const adj = enemyBoard.tiles[nr]?.[nc];
+      if (adj && adj.color) {
+        adj.color = 'yellow';
+        break;
+      }
+    }
+    // v3.1: 블링크 조건부 데미지 버프는 삭제됐다.
     particleSystem.addFloatingText(this.x, this.y - 30, 'BLINK CHARGE!', '#FFCC00', 16);
     particleSystem.addShockwave(this.x, this.y, 110, '#FFCC00');
   }
@@ -1024,9 +1063,10 @@ export class AIController {
   }
 
   // QA SIM (2026-12-05): stage-independent setup for one QA match.
-  // Single archetype, AI level 3, HP 120 — no stage values, no boss
-  // flags. Mirrors reset() + the resettable half of setStage() so the
-  // normal stage path is untouched.
+  // Single archetype, AI level 3, v3.1 archetype HP (130 / glass cannon
+  // 105), core 320 — no stage values, no boss flags. Mirrors reset() +
+  // the resettable half of setStage() so the normal stage path is
+  // untouched.
   public resetForQa(startX: number, startY: number, archetype: ArchetypeId) {
     this.x = startX;
     this.y = startY;
@@ -1036,22 +1076,25 @@ export class AIController {
     this.isFinalBoss = false;
     this.isSectorBoss = false;
     this.isBoss = false;
-    this.maxHp = DEFAULT_PLAYER_HP;
-    this.hp = DEFAULT_PLAYER_HP;
-    this.displayHp = DEFAULT_PLAYER_HP;
+    this.maxHp = ARCHETYPE_CONFIG[archetype].hp;
+    this.hp = ARCHETYPE_CONFIG[archetype].hp;
+    this.displayHp = ARCHETYPE_CONFIG[archetype].hp;
     this.shield = 0;
     this.absorbCooldownRemaining = 0;
     this.overdriveActive = false;
+    this.overdriveRemaining = 0;
+    this.justDodgeTriggered = false;
+    this.comboTimer = 0;
+    this.comboCount = 0;
     this.awakened = false;
-    this.bossCoreHp = DEFAULT_CORE_HP;
-    this.bossCoreMaxHp = DEFAULT_CORE_HP;
+    this.bossCoreHp = COMBAT_CONFIG.baseCoreHp;
+    this.bossCoreMaxHp = COMBAT_CONFIG.baseCoreHp;
     this.bossComboQueue = [];
     this.bossComboTimer = 0;
     this.bossComboAlt = false;
     this.skillCooldowns = {};
-    this.swapBuffRemaining = 0;
-    this.speedBuffRemaining = 0;
-    this.discardStacks = 3;
+    this.swapSpeedArmed = false;
+    this.discardStacks = COMBAT_CONFIG.discardMaxStacks;
     this.discardRecharge = 0;
     this.bypassAbsorb = false;
     this.coreCrisis = false;
@@ -1069,6 +1112,29 @@ export class AIController {
     this.moveToCenter = false;
     this.bossSkillTimer = 5.0;
     this.bossSkillCycle = 0;
+  }
+
+  // v3.1 모노크롬 흡수 (PlayerCharacter.absorbShield와 동일 규칙):
+  // 디스카드 미소모, 실드 +3 (상한 18), 흡수 후딜 0.40초. 후딜 중에는
+  // 0을 반환한다.
+  public absorbShield(): number {
+    if (this.absorbCooldownRemaining > 0) return 0;
+    const gain = Math.max(
+      0,
+      Math.min(ARCHETYPE_CONFIG.monochrome.absorbShieldGain, ARCHETYPE_CONFIG.monochrome.shieldCap - this.shield)
+    );
+    this.shield += gain;
+    this.absorbCooldownRemaining = ARCHETYPE_CONFIG.monochrome.absorbCooldownSec;
+    return gain;
+  }
+
+  // v3.1 저스트 대시 (PlayerCharacter.tryJustDodge와 동일 인터페이스).
+  // AI는 대시하지 않으므로 항상 false를 반환한다.
+  public tryJustDodge(): boolean {
+    if (this.dashDurationRemaining <= 0 || this.justDodgeTriggered) return false;
+    this.justDodgeTriggered = true;
+    this.discardStacks = Math.min(COMBAT_CONFIG.discardMaxStacks, this.discardStacks + 1);
+    return true;
   }
 
   // QA 대칭 (2026-12-05): 클래스 승리 시 스킬 쿨다운 -1초 — 플레이어 측과
