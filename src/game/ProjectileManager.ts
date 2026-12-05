@@ -10,26 +10,34 @@ import { soundManager } from '../audio/soundManager';
 import { COLOR_HEX, GRID_ROWS } from './GridEngine';
 import {
   LANCER_SPEAR_SPEED_MULT,
-  MONOCHROME_BLUE_CLASH_TAKEN_MULT,
   MONOCHROME_OVERDRIVE_MULT,
   MONOCHROME_RED_DMG_MULT,
   PAINTER_BIG_SPEED_MULT,
-  SNIPER_BIG_HIT_DMG_MULT,
   CLASH_ADVANTAGE_MULT,
+  CLASH_DISADVANTAGE_MULT,
   FRONTLINE_DMG_MULT,
   FRONTLINE_SPEED_MULT,
   OVERCHARGE_SPEED_MULT,
   SPEAR_SPEED_MULT,
   WAVE_WALL_CELL_HP_BONUS,
 } from './archetypes';
+import { ARCHETYPE_CONFIG, COMBAT_CONFIG, DAMAGE_CONFIG } from '../config/balance';
 
-// v3.0 cluster-size damage table (fixed TOTAL damage per projectile,
+// v3.1 cluster-size damage table (fixed TOTAL damage per projectile,
 // capped at 8 cells — 9+ cells keep only their cell-HP tiers).
 // damagePerCell = table / cell count, kept as a float: the final hit
-// rounds after multipliers, so the total stays on the table. 1-2 cell
-// clusters (sniper quick shots) extrapolate the 3-cell rate (4/cell):
-// 1 cell -> 4, 2 cells -> 8.
-export const CLUSTER_DAMAGE_TABLE: readonly number[] = [0, 4, 8, 12, 16, 20, 23, 25, 27];
+// rounds after multipliers, so the total stays on the table.
+export const CLUSTER_DAMAGE_TABLE: readonly number[] = [
+  0,
+  DAMAGE_CONFIG.clusterBaseDamage[1],
+  DAMAGE_CONFIG.clusterBaseDamage[2],
+  DAMAGE_CONFIG.clusterBaseDamage[3],
+  DAMAGE_CONFIG.clusterBaseDamage[4],
+  DAMAGE_CONFIG.clusterBaseDamage[5],
+  DAMAGE_CONFIG.clusterBaseDamage[6],
+  DAMAGE_CONFIG.clusterBaseDamage[7],
+  DAMAGE_CONFIG.clusterBaseDamage[8],
+];
 export function clusterBaseDamage(cellCount: number): number {
   return CLUSTER_DAMAGE_TABLE[Math.max(0, Math.min(cellCount, 8))];
 }
@@ -93,31 +101,30 @@ export class ProjectileManager {
       baseHp += WAVE_WALL_CELL_HP_BONUS;
     }
 
-    // v3.0 damage pipeline (single source of truth for the order):
-    //   base = CLUSTER_DAMAGE_TABLE[min(cells, 8)] (fixed total)
+    // v3.1 damage pipeline (single source of truth for the order):
+    //   base = DAMAGE_CONFIG.clusterBaseDamage[min(cells, 8)] (fixed total)
     //   per-cell base = base / cells
     //   creation-time multipliers (baked into damagePerCell here):
-    //     frontline x1.20, monochrome red x1.15, sniper 3+ x1.10,
-    //     overdrive x1.35
+    //     frontline x1.20, monochrome red x1.20, overdrive (red) x1.25
     //   launch-buff multipliers (GameEngine, packet-carried):
-    //     transporter swap x1.15, speedster blink x1.20, royale KO +10%
+    //     transporter swap speed x1.15 (speed only), royale KO +10%
     //   hit-time multipliers (GameEngine, applied at impact):
     //     combo 1+0.06*count (cap x1.60), core x2 after 90s,
-    //     sniper 1-2 core x0.40
-    //   hard caps last: character 30, core 55.
+    //     sniper 1-2 core x0.50
+    //   soft caps last (GameEngine applySoftCap): character 26/42,
+    //   core 50/70 (90s+: 100/140).
     const baseTotal = clusterBaseDamage(count);
     let dmgMult = 1.0;
     if (archetypeId === 'monochrome' && cluster.color === 'red') {
-      dmgMult *= MONOCHROME_RED_DMG_MULT; // v3.0: red +15% (was x2.0)
+      dmgMult *= MONOCHROME_RED_DMG_MULT; // v3.1: red +20%
     }
-    if (overdriveActive) {
-      dmgMult *= MONOCHROME_OVERDRIVE_MULT; // v3.0: x1.35 (was x1.5)
+    // v3.1: Blood Overdrive boosts red launches x1.25 for 3.0s (the
+    // monochrome overdrive flag is duration-based now, not one-launch).
+    if (overdriveActive && cluster.color === 'red') {
+      dmgMult *= MONOCHROME_OVERDRIVE_MULT;
     }
-    // v3.0 sniper: a 3+ cluster hit deals +10% damage.
-    if (archetypeId === 'sniper' && count >= 3) {
-      dmgMult *= SNIPER_BIG_HIT_DMG_MULT;
-    }
-    // v3.0 frontline bonus: +20% damage on launches from the front 2 rows.
+    // v3.1: the old sniper 3+ +10% passive is deleted.
+    // v3.1 frontline bonus: +20% damage on launches from the front 2 rows.
     if (frontline) {
       dmgMult *= FRONTLINE_DMG_MULT;
     }
@@ -132,20 +139,19 @@ export class ProjectileManager {
     else if (cluster.color === 'yellow') speedMult = 1.0;
 
     if (cluster.shapeType === 'spear') {
-      // v2.2 balance: lancer spear 2.0 -> 1.45 (still the fastest spear,
-      // but slow enough to react to / intercept in the neutral zone).
-      // v3.0: 1.45 -> 1.40.
+      // v3.1: lancer spear x1.65.
       speedMult *= (archetypeId === 'lancer' ? LANCER_SPEAR_SPEED_MULT : SPEAR_SPEED_MULT);
     }
     if (cluster.shapeType === 'wall' && archetypeId === 'wave') {
-      speedMult *= 2.0;
+      // v3.1: wave wall is slower (x0.85), not faster.
+      speedMult *= ARCHETYPE_CONFIG.wave.wallSpeedMult;
     }
-    // v3.0 painter: a 5+ cluster launch is +10% faster.
-    if (archetypeId === 'painter' && count >= 5) {
+    // v3.1 painter: a 5+ cluster launch is x0.82 speed (slower, not faster).
+    if (archetypeId === 'painter' && count >= ARCHETYPE_CONFIG.painter.heavyClusterThreshold) {
       speedMult *= PAINTER_BIG_SPEED_MULT;
     }
 
-    const baseVy = 560; // px/s (v2.2)
+    const baseVy = COMBAT_CONFIG.baseProjectileSpeed; // px/s
     // v2.2 frontline bonus: +15% speed on launches from the front 2 rows.
     const frontlineSpeed = frontline ? FRONTLINE_SPEED_MULT : 1.0;
     const vy = owner === 'player' ? -baseVy * speedMult * frontlineSpeed : baseVy * speedMult * frontlineSpeed;
@@ -211,8 +217,8 @@ export class ProjectileManager {
       cellWidth: cellW,
       cellHeight: cellH,
       cells: [{ relCol: 0, relRow: 0, hp: 2, maxHp: 2, destroyed: false }],
-      // v3.0: Piercing Beam damage 24 (was 12).
-      damagePerCell: 24,
+      // v3.1: Piercing Beam damage 28, combo +2 on hit (engine side).
+      damagePerCell: ARCHETYPE_CONFIG.sniper.beamDamage,
       speedMultiplier: 2.2,
       glowColor: '#00FFAA',
       trailTimer: 0,
@@ -279,14 +285,15 @@ export class ProjectileManager {
     const playerProjs = this.projectiles.filter((p) => p.owner === 'player');
     const enemyProjs = this.projectiles.filter((p) => p.owner === 'enemy');
 
-    // v2.2 type advantage in neutral clashes only: blue > red > yellow >
-    // blue. The advantaged side deals double clash damage. Direct hits on
-    // characters and cores are NOT affected.
-    // v2.2 balance: Monochrome red no longer fully ignores blue — blue
-    // deals 1.5x clash damage to it (a normal red projectile takes 2x).
-    // The phase-2 awakened final boss shares the same reduced immunity.
+    // v3.1 type advantage in neutral clashes only: blue > red > yellow >
+    // blue. The advantaged side deals 2.0x clash damage, the disadvantaged
+    // side 0.5x. Direct hits on characters and cores are NOT affected.
+    // v3.1: monochrome red takes the honest blue x2.0 — the old 1.5x
+    // reduction and the clash-immunity exception are deleted.
+    // Clash damage is a fixed 1.0 per cell exchange times the multiplier:
+    // a counter cell (HP 1) destroys an HP 2 spear/wall cell (1x2.0) and
+    // survives at HP 0.5 (1x0.5 incoming).
     const beats = (a: ShapeProjectile, b: ShapeProjectile): boolean => {
-      if (b.color === 'red' && (b.archetypeId === 'monochrome' || b.archetypeId === 'boss-awakened')) return false;
       return (
         (a.color === 'blue' && b.color === 'red') ||
         (a.color === 'red' && b.color === 'yellow') ||
@@ -295,16 +302,10 @@ export class ProjectileManager {
     };
 
     // Clash damage multiplier for `attacker` hitting `defender`.
-    // v3.0: type advantage is x1.75 (was x2.0).
+    // v3.1: advantage x2.0 / disadvantage x0.5.
     const clashMult = (attacker: ShapeProjectile, defender: ShapeProjectile): number => {
       if (beats(attacker, defender)) return CLASH_ADVANTAGE_MULT;
-      if (
-        attacker.color === 'blue' &&
-        defender.color === 'red' &&
-        (defender.archetypeId === 'monochrome' || defender.archetypeId === 'boss-awakened')
-      ) {
-        return MONOCHROME_BLUE_CLASH_TAKEN_MULT;
-      }
+      if (beats(defender, attacker)) return CLASH_DISADVANTAGE_MULT;
       return 1;
     };
 
@@ -334,10 +335,10 @@ export class ProjectileManager {
               const clashX = (Math.max(pLeft, eLeft) + Math.min(pRight, eRight)) / 2;
               const clashY = (Math.max(pTop, eTop) + Math.min(pBottom, eBottom)) / 2;
 
-              // Exchange damage (type advantage doubles the advantaged
-              // side's clash damage; blue vs monochrome red is 1.5x).
-              const pDamageToTake = eCell.hp * clashMult(eProj, pProj);
-              const eDamageToTake = pCell.hp * clashMult(pProj, eProj);
+              // Exchange damage: fixed 1.0 per cell exchange times the
+              // type multiplier (advantage 2.0 / disadvantage 0.5).
+              const pDamageToTake = 1 * clashMult(eProj, pProj);
+              const eDamageToTake = 1 * clashMult(pProj, eProj);
 
               pCell.hp -= pDamageToTake;
               eCell.hp -= eDamageToTake;
