@@ -201,11 +201,6 @@ export class GameEngine {
   private peerDisconnectHandled: boolean = false;
 
   public renderer: CanvasRenderer;
-  // Mobile portrait layout v1: true while the world is the 1080x1080
-  // square (single/boss/arcade only). Online, royale and local 2P never
-  // set this — their move sync is world-pixel based, so a different
-  // world width would desync the peer.
-  public portraitLayout: boolean = false;
   public playerBoard: GridBoard;
   public enemyBoard: GridBoard;
   public player: PlayerCharacter;
@@ -737,7 +732,7 @@ export class GameEngine {
     }
     this.shrinkRect = this.boardRect(this.renderer.playerOriginX, this.renderer.playerOriginY, this.playerBoard);
     this.shrinkRect2 = this.mode === 'royale' ? null : this.boardRect(this.renderer.enemyOriginX, this.renderer.enemyOriginY, this.enemyBoard);
-    this.particleSystem.addFloatingText(this.centerX(), 500, '수축 존 시작!', '#FF4444', 24);
+    this.particleSystem.addFloatingText(960, 500, '수축 존 시작!', '#FF4444', 24);
     soundManager.playBossWarning();
     this.triggerStateUpdate();
   }
@@ -877,55 +872,6 @@ export class GameEngine {
     this.ctx = canvas.getContext('2d');
     this.setupInputs();
     this.startLoop();
-  }
-
-  // Mobile portrait layout v1: switch the renderer world between the
-  // 1920x1080 landscape world and the 1080x1080 portrait square, and
-  // keep everything on the board. Characters keep their cell and move
-  // to the new cell center (their cell is the gameplay state; the pixel
-  // position is derived). In-flight projectiles and defense meteors
-  // shift by the origin delta. Shrink anchors are re-derived from the
-  // new origins; the shrink rects themselves are recomputed every frame
-  // by updateShrinkRects(). App pauses the battle on rotation, so this
-  // never runs mid-flight at full speed.
-  public setPortraitLayout(active: boolean) {
-    if (this.portraitLayout === active) return;
-    const oldOriginX = this.renderer.playerOriginX;
-    this.portraitLayout = active;
-    this.renderer.setLayout(active ? 1080 : 1920, 1080, active ? 'portrait' : 'landscape');
-    const dx = this.renderer.playerOriginX - oldOriginX;
-    const stepX = this.renderer.cellW + this.renderer.gap;
-    const stepY = this.renderer.cellH + this.renderer.gap;
-    const recenter = (
-      c: { x: number; y: number; currentCol: number; currentRow: number; targetX?: number; targetY?: number },
-      originX: number,
-      originY: number
-    ) => {
-      const nx = originX + c.currentCol * stepX + this.renderer.cellW / 2;
-      const ny = originY + c.currentRow * stepY + this.renderer.cellH / 2;
-      c.x = nx;
-      c.y = ny;
-      if (c.targetX !== undefined) c.targetX = nx;
-      if (c.targetY !== undefined) c.targetY = ny;
-    };
-    recenter(this.player, this.renderer.playerOriginX, this.renderer.playerOriginY);
-    recenter(this.enemy, this.renderer.enemyOriginX, this.renderer.enemyOriginY);
-    if (this.player2) recenter(this.player2, this.renderer.enemyOriginX, this.renderer.enemyOriginY);
-    this.projectileMgr.shiftAll(dx);
-    for (const m of this.defenseMeteors) m.x += dx;
-    if (this.shrinkAnchor) {
-      this.shrinkAnchor = this.boardCenterAnchor(this.renderer.playerOriginX, this.renderer.playerOriginY);
-    }
-    if (this.shrinkAnchor2) {
-      this.shrinkAnchor2 = this.boardCenterAnchor(this.renderer.enemyOriginX, this.renderer.enemyOriginY);
-    }
-  }
-
-  // Canvas center X: 960 in the landscape world, 540 in the portrait
-  // square. Center-anchored canvas text (countdown, floating banners)
-  // uses this instead of a hardcoded 960.
-  private centerX(): number {
-    return this.renderer.canvasWidth / 2;
   }
 
   public destroy() {
@@ -1252,7 +1198,7 @@ export class GameEngine {
       if (this.status === 'playing' && !this.peerDisconnectHandled) {
         this.peerDisconnectHandled = true;
         this.beginSlowmo('victory');
-        this.particleSystem.addFloatingText(this.centerX(), 540, 'OPPONENT DISCONNECTED!', '#FF3366', 22);
+        this.particleSystem.addFloatingText(960, 540, 'OPPONENT DISCONNECTED!', '#FF3366', 22);
         soundManager.playVictory();
         this.triggerStateUpdate();
       }
@@ -2975,7 +2921,7 @@ export class GameEngine {
       if (!networkManager.isConnected) {
         this.peerDisconnectHandled = true;
         this.beginSlowmo('defeat', 'CONNECTION LOST');
-        this.particleSystem.addFloatingText(this.centerX(), 540, 'CONNECTION LOST', '#FF3366', 22);
+        this.particleSystem.addFloatingText(960, 540, 'CONNECTION LOST', '#FF3366', 22);
         soundManager.playDefeat();
         this.triggerStateUpdate();
         return;
@@ -2983,7 +2929,7 @@ export class GameEngine {
       if (!networkManager.opponentConnected) {
         this.peerDisconnectHandled = true;
         this.beginSlowmo('victory');
-        this.particleSystem.addFloatingText(this.centerX(), 540, 'OPPONENT DISCONNECTED!', '#FF3366', 22);
+        this.particleSystem.addFloatingText(960, 540, 'OPPONENT DISCONNECTED!', '#FF3366', 22);
         soundManager.playVictory();
         this.triggerStateUpdate();
         return;
@@ -2993,7 +2939,7 @@ export class GameEngine {
       if (!networkManager.isConnected) {
         this.peerDisconnectHandled = true;
         this.beginSlowmo('defeat', 'CONNECTION LOST');
-        this.particleSystem.addFloatingText(this.centerX(), 540, 'CONNECTION LOST', '#FF3366', 22);
+        this.particleSystem.addFloatingText(960, 540, 'CONNECTION LOST', '#FF3366', 22);
         soundManager.playDefeat();
         this.triggerStateUpdate();
         return;
@@ -3013,7 +2959,7 @@ export class GameEngine {
       // never covers either board. It rises ~31px over its 0.9s life
       // (35px/s), ending at ~468 — clear of the watermark (baseline 525)
       // and both boards (enemy bottom 384, player top 656).
-      this.particleSystem.addFloatingText(this.centerX(), 500, '10초 후 수축 존 시작! (중앙으로 모여라!)', '#FF4444', 22);
+      this.particleSystem.addFloatingText(960, 500, '10초 후 수축 존 시작! (중앙으로 모여라!)', '#FF4444', 22);
       this.triggerStateUpdate();
     }
     if (!this.isArcade && this.shrinkPhase === 'warning' && this.gameTime >= 90) {
@@ -3457,7 +3403,7 @@ export class GameEngine {
     if (!this.megaBarrier && now >= this.megaGroggyUntil) {
       this.megaBarrier = true;
       this.issueMegaOrder();
-      this.particleSystem.addFloatingText(this.centerX(), 300, '배리어 재생성!', '#33CCFF', 18);
+      this.particleSystem.addFloatingText(960, 300, '배리어 재생성!', '#33CCFF', 18);
       this.triggerStateUpdate();
     }
     // 지령 제한 시간 초과: 레이저 패턴 + 다음 지령.
@@ -3510,7 +3456,7 @@ export class GameEngine {
     this.megaLaserCols = [...cols];
     this.megaLaserFireAt = this.gameTime + MEGA_LASER_TELEGRAPH_SEC;
     this.megaLaserArmed = true;
-    this.particleSystem.addFloatingText(this.centerX(), 500, '파훼 실패! 레이저 경고!', '#FF2244', 20);
+    this.particleSystem.addFloatingText(960, 500, '파훼 실패! 레이저 경고!', '#FF2244', 20);
     soundManager.playBossWarning();
   }
 
@@ -3625,8 +3571,8 @@ export class GameEngine {
           this.megaBarrier = false;
           this.megaGroggyUntil = this.gameTime + MEGA_GROGGY_SEC;
           this.megaOrder = null;
-          this.particleSystem.addShockwave(this.centerX(), 232, 200, '#FFD166');
-          this.particleSystem.addFloatingText(this.centerX(), 300, '약점 파훼! 그로기 5초!', '#FFD166', 22);
+          this.particleSystem.addShockwave(960, 232, 200, '#FFD166');
+          this.particleSystem.addFloatingText(960, 300, '약점 파훼! 그로기 5초!', '#FFD166', 22);
           soundManager.playStageClear();
         }
         this.triggerStateUpdate();
@@ -3666,7 +3612,7 @@ export class GameEngine {
         this.rushMissions.shift();
         this.rushMissions.push(randomRushMission(this.rushOrdersDone));
         this.particleSystem.addFloatingText(
-          this.centerX(),
+          960,
           500,
           `미션 달성! +${gain}점 · +${RUSH_BONUS_SEC.toFixed(1)}초`,
           '#FFD166',
@@ -4345,7 +4291,7 @@ export class GameEngine {
       // side and desynced the boards.
       if (broadcastRematch) {
         networkManager.requestRematch();
-        this.particleSystem.addFloatingText(this.centerX(), 540, 'REMATCH REQUESTED - WAITING FOR OPPONENT', '#33CCFF', 20);
+        this.particleSystem.addFloatingText(960, 540, 'REMATCH REQUESTED - WAITING FOR OPPONENT', '#33CCFF', 20);
         this.triggerStateUpdate();
       }
       return;
@@ -4422,9 +4368,9 @@ export class GameEngine {
       ctx.textBaseline = 'middle';
       ctx.strokeStyle = 'rgba(3, 6, 12, 0.9)';
       ctx.lineWidth = 10;
-      ctx.strokeText(label, this.centerX(), 540);
+      ctx.strokeText(label, 960, 540);
       ctx.fillStyle = label === 'FIGHT!' ? '#FFD166' : '#FFFFFF';
-      ctx.fillText(label, this.centerX(), 540);
+      ctx.fillText(label, 960, 540);
       ctx.restore();
       return;
     }
