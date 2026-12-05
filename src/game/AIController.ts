@@ -1070,4 +1070,13 @@ export class AIController {
     this.bossSkillTimer = 5.0;
     this.bossSkillCycle = 0;
   }
+
+  // QA 대칭 (2026-12-05): 클래스 승리 시 스킬 쿨다운 -1초 — 플레이어 측과
+  // 동일 규칙을 AI에도 적용한다. GameEngine의 onClashWin에서 QA 모드로만
+  // 호출한다 (싱글·보스 모드의 적 AI에는 적용하지 않음).
+  public reduceSkillCooldowns(seconds: number): void {
+    for (const k of Object.keys(this.skillCooldowns) as ArchetypeId[]) {
+      this.skillCooldowns[k] = Math.max(0, (this.skillCooldowns[k] ?? 0) - seconds);
+    }
+  }
 }

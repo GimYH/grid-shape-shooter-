@@ -499,8 +499,16 @@ export class GameEngine {
       this.stats.clashesWon++;
       if (winnerOwner === 'player') {
         this.player.skillCooldownRemaining = Math.max(0, this.player.skillCooldownRemaining - 1.0);
+        // QA 대칭 (2026-12-05): P1 두뇌의 쿨다운도 줄인다. QA에서는
+        // 두뇌 쿨다운과 캐릭터 쿨다운의 이중 게이트라 캐릭터 것만
+        // 줄여서는 체감이 없다.
+        if (this.mode === 'qa') this.playerAI?.reduceSkillCooldowns(1.0);
       } else if (this.player2) {
         this.player2.skillCooldownRemaining = Math.max(0, this.player2.skillCooldownRemaining - 1.0);
+      } else if (this.mode === 'qa') {
+        // QA 대칭 (2026-12-05): 적 AI의 쿨다운도 -1초. 싱글·보스
+        // 모드의 적 AI에는 적용하지 않는다.
+        this.enemy.reduceSkillCooldowns(1.0);
       }
       if (clashPos) {
         this.particleSystem.addFloatingText(
@@ -1494,7 +1502,7 @@ export class GameEngine {
   // QA: 플레이어측 두뇌 1프레임 구동. 두뇌의 체력·실드·스택 상태를
   // PlayerCharacter에서 동기화한 뒤 판단하게 하고, 두뇌 위치를
   // 플레이어에 복사한다 (이후 player.update가 타이머·넉백을 처리한다).
-  private runPlayerAI(dt: number) {
+  private runPlayerAI(dt: number, projectiles: ShapeProjectile[] = this.projectileMgr.projectiles) {
     const brain = this.playerAI;
     if (!brain) return;
     brain.hp = this.player.hp;
@@ -1510,7 +1518,7 @@ export class GameEngine {
       this.renderer.cellH,
       this.renderer.gap,
       this.playerBoard,
-      this.projectileMgr.projectiles,
+      projectiles,
       this.particleSystem,
       this.handlePlayerAILaunch,
       () => {
@@ -1563,13 +1571,20 @@ export class GameEngine {
   };
 
   // QA 전용 적측 콤보 추적: 플레이어 콤보와 같은 규칙(1투사체당 +1,
-  // 4초 유지)으로 세되, 데미지에는 곱하지 않는다 (싱글 모드 규칙 유지).
+  // 4초 유지)으로 센다.
+  // QA 대칭 (2026-12-05): combo2 카운터도 함께 올려 적측 데미지에도
+  // 콤보 배율을 적용한다. 아래 적측 분기의 게이트가 'qa'를 포함하므로,
+  // 여기서 올린 combo2Count가 데미지에 곱해진다 (싱글 모드 규칙과 달리
+  // QA에서는 양쪽 콤보가 대칭이다).
   private qaTrackEnemyCombo(p: ShapeProjectile) {
     if (countsForCombo(p.archetypeId, p.cells.length, p.isBeam) && !p.comboAwarded) {
       p.comboAwarded = true;
       this.qaEnemyComboCount++;
       this.qaEnemyComboTimer = 4.0;
       this.qaEnemyComboMax = Math.max(this.qaEnemyComboMax, this.qaEnemyComboCount);
+      this.combo2Count++;
+      this.combo2Timer = 4.0;
+      this.combo2Max = Math.max(this.combo2Max, this.combo2Count);
     }
   }
 
@@ -3140,11 +3155,17 @@ export class GameEngine {
       // Offline mode. In local 2P both characters are driven from the
       // keyboard (P1 WASD, P2 Arrows); the old code ran updateRemote on
       // P2 here, which left P2 frozen in place.
+      // QA 대칭 (2026-12-05): 양쪽 두뇌가 같은 스텝 시작 시점의 투사체를
+      // 보고 판단한다. 스냅샷이 없으면 뒤에 도는 적 AI가 P1의 같은 스텝
+      // 발사까지 보고 판단해 1스텝 정보 우위를 가진다. AI는 투사체 배열을
+      // 읽기 전용으로 쓰므로 복사본으로 충분하다. QA가 아니면 라이브
+      // 배열 그대로 (동작 불변).
+      const aiProjectiles = this.mode === 'qa' ? [...this.projectileMgr.projectiles] : this.projectileMgr.projectiles;
       // QA SIM: 플레이어측은 두뇌가 먼저 움직이고, player.update는
       // 빈 키 맵으로 타이머·넉백만 처리한다. 처리된 위치는 두뇌에
       // 되돌려준다 (넉백으로 밀린 만큼 두뇌 위치도 따라간다).
       if (this.mode === 'qa' && this.playerAI) {
-        this.runPlayerAI(dt);
+        this.runPlayerAI(dt, aiProjectiles);
       }
       const isLocal2P = this.mode === 'multi';
       this.player.analogMove = this.joystickVector;
@@ -3193,7 +3214,7 @@ export class GameEngine {
           this.renderer.cellH,
           this.renderer.gap,
           this.enemyBoard,
-          this.projectileMgr.projectiles,
+          aiProjectiles,
           this.particleSystem,
           this.handleEnemyLaunch,
           () => {
@@ -3303,9 +3324,15 @@ export class GameEngine {
       // 180초를 넘기면 무승부 (수축 존이 135초에 완전 폐쇄되므로
       // 무한정 끌리지 않지만, 혹시 모를 장기전을 끊는 안전장치).
       if (this.status === 'playing') {
-        if (this.enemy.hp <= 0 || this.enemyCore.hp <= 0) {
+        // QA 대칭 (2026-12-05): 양쪽이 같은 스텝에 죽으면 P1 승리가
+        // 아니라 무승부로 기록한다 (180초 초과 무승부와 동일 경로).
+        const p1Dead = this.player.hp <= 0 || this.playerCore.hp <= 0;
+        const p2Dead = this.enemy.hp <= 0 || this.enemyCore.hp <= 0;
+        if (p1Dead && p2Dead) {
+          this.finishQaMatch('draw', 'DRAW');
+        } else if (p2Dead) {
           this.finishQaMatch('p1', this.enemy.hp <= 0 ? 'KO' : 'CORE DESTROYED');
-        } else if (this.player.hp <= 0 || this.playerCore.hp <= 0) {
+        } else if (p1Dead) {
           this.finishQaMatch('p2', this.player.hp <= 0 ? 'KO' : 'CORE DESTROYED');
         } else if (this.gameTime >= QA_DRAW_SEC) {
           this.finishQaMatch('draw', 'DRAW');
@@ -4079,16 +4106,18 @@ export class GameEngine {
             // 0.3s collapse-push protection) is up, the cell passes through
             // with no hit resolution at all.
             if (this.player.invincibleTimer > 0) continue;
-            // QA SIM: 적측 콤보만 추적한다 (데미지에는 곱하지 않음).
+            // QA SIM: 적측 콤보를 추적한다 (위에서 combo2 카운터도 함께
+            // 올린다 — QA 대칭, 2026-12-05).
             if (this.mode === 'qa') this.qaTrackEnemyCombo(p);
-            // Second-side combo (local/online 2P and royale incoming
-            // only). In local 2P the damage scales with it; online, the
+            // Second-side combo (local/online 2P, royale incoming, and
+            // QA). In local 2P the damage scales with it; online, the
             // attacker's own client is the damage authority for its combo,
             // so this side keeps the unscaled value and the 'hit' packet
             // syncs HP. In royale the damage is already final in the
-            // packet, and my HP is reported via royale_status.
+            // packet, and my HP is reported via royale_status. In QA the
+            // enemy combo scales damage exactly like the player's.
             let dmg = p.damagePerCell;
-            if (this.mode === 'multi' || this.mode === 'royale') {
+            if (this.mode === 'multi' || this.mode === 'royale' || this.mode === 'qa') {
               // v2.2 balance: a sniper 1-2 cell snipe does not raise the
               // combo or refresh its timer (damage still scales with the
               // current streak).
@@ -4142,6 +4171,22 @@ export class GameEngine {
               this.player.slowTimer = 2.0;
               this.playerBoard.contaminateAt(this.player.currentCol, this.player.currentRow);
             }
+            // QA 대칭 (2026-12-05): 적측 메테오도 P1과 동일하게 AOE를
+            // 준다 (수치·캡 동일: 캐릭터 최대 30). 싱글·멀티·로얄에서는
+            // 기존 동작 유지 (적 메테오 AOE 없음).
+            if (this.mode === 'qa' && p.shapeType === 'meteor' && !p.isMeteorExploding) {
+              p.isMeteorExploding = true;
+              // v3.0: 메테오 AOE는 테이블 기반 — 투사체 전체 테이블
+              // 총합 x 콤보, 상한 30 (P1 직접 명중 AOE와 동일).
+              const meteorDmg = Math.min(
+                MAX_SINGLE_HIT_DMG,
+                Math.round(p.damagePerCell * p.cells.length * this.combo2Multiplier)
+              );
+              this.player.takeDamage(meteorDmg, true);
+              this.stats.damageTaken += meteorDmg;
+              this.particleSystem.addShockwave(cellCenterX, cellCenterY, 160, '#FF5500');
+              this.particleSystem.addFloatingText(this.player.x, this.player.y - 50, `METEOR -${meteorDmg} AOE!`, '#FF5500', 20);
+            }
             // v3.0: 0.18s consecutive-hit protection after a direct hit
             // (was 0.15s).
             this.player.invincibleTimer = Math.max(this.player.invincibleTimer, 0.18);
@@ -4177,10 +4222,11 @@ export class GameEngine {
             continue;
           }
           if (cellCenterY > boardBottom && col >= 2 && col <= 6) {
-            // QA SIM: 적측 콤보만 추적한다 (데미지에는 곱하지 않음).
+            // QA SIM: 적측 콤보를 추적한다 (위에서 combo2 카운터도 함께
+            // 올린다 — QA 대칭, 2026-12-05).
             if (this.mode === 'qa') this.qaTrackEnemyCombo(p);
             let dmg = p.damagePerCell;
-            if (this.mode === 'multi' || this.mode === 'royale') {
+            if (this.mode === 'multi' || this.mode === 'royale' || this.mode === 'qa') {
               // v2.2 balance: a sniper 1-2 cell snipe does not raise the
               // combo or refresh its timer (damage still scales with the
               // current streak).
@@ -4224,6 +4270,22 @@ export class GameEngine {
             // (Royale reports HP via royale_status instead.)
             if (this.isOnline && this.mode !== 'royale') {
               networkManager.sendAction('core_hit', { newHp, dmg: finalDmg });
+            }
+            // QA 대칭 (2026-12-05): 적측 메테오 코어 AOE도 P1과 동일하게
+            // (수치·캡 동일: 코어 최대 55). 싱글·멀티·로얄에서는 기존
+            // 동작 유지 (적 메테오 코어 AOE 없음).
+            if (this.mode === 'qa' && p.shapeType === 'meteor' && !p.isMeteorExploding) {
+              p.isMeteorExploding = true;
+              // v3.0: 메테오 AOE는 테이블 기반 — 투사체 전체 테이블
+              // 총합 x 콤보 x 코어 배율, 상한 55 (P1 코어 명중 AOE와 동일).
+              const meteorDmg = Math.min(
+                MAX_CORE_HIT_DMG,
+                Math.round(p.damagePerCell * p.cells.length * this.combo2Multiplier * coreMult)
+              );
+              this.damageCore('player', meteorDmg);
+              this.stats.damageTaken += meteorDmg;
+              this.particleSystem.addShockwave(cellCenterX, cellCenterY, 160, '#FF5500');
+              this.particleSystem.addFloatingText(cellCenterX, cellCenterY - 30, `METEOR -${meteorDmg} AOE!`, '#FF5500', 20);
             }
             this.triggerStateUpdate();
           }
