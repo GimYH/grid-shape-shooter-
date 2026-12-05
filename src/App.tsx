@@ -391,7 +391,6 @@ export default function App() {
               setOnlineModalMode('royale');
               setShowOnlineModal(true);
             }}
-            onOpenQa={() => setQaOpen(true)}
           />
         )}
 
